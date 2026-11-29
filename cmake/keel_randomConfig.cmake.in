@@ -4,4 +4,7 @@ include(CMakeFindDependencyMacro)
 find_dependency(keel)
 
 include("${CMAKE_CURRENT_LIST_DIR}/keel_randomTargets.cmake")
+if(TARGET keel::keel_random AND NOT TARGET keel::random)
+    add_library(keel::random ALIAS keel::keel_random)
+endif()
 check_required_components(keel_random)
