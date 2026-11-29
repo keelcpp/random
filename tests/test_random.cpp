@@ -141,18 +141,21 @@ void test_mt19937_vectors() {
     // State save & restore round-trip.
     keel::u32 state[keel::random::Mt19937::kStateSize] = {};
     keel::usize idx = 0;
-    mt.get_state(keel::MutArrayRef<keel::u32>(state, keel::random::Mt19937::kStateSize), idx);
+    CHECK(!mt.get_state(keel::MutArrayRef<keel::u32>(state, 10), idx).is_ok());
+    CHECK(mt.get_state(keel::MutArrayRef<keel::u32>(state, keel::random::Mt19937::kStateSize), idx).is_ok());
     const keel::u32 next_a = mt.next_u32();
     const keel::f64 next_f = mt.next_f64_open();
 
     keel::random::Mt19937 mt_restored;
-    mt_restored.set_state(keel::ArrayRef<keel::u32>(state, keel::random::Mt19937::kStateSize), idx);
+    CHECK(!mt_restored.set_state(keel::ArrayRef<keel::u32>(state, 10), idx).is_ok());
+    CHECK(!mt_restored.set_state(keel::ArrayRef<keel::u32>(state, keel::random::Mt19937::kStateSize), 999).is_ok());
+    CHECK(mt_restored.set_state(keel::ArrayRef<keel::u32>(state, keel::random::Mt19937::kStateSize), idx).is_ok());
     CHECK(mt_restored.next_u32() == next_a);
     CHECK(mt_restored.next_f64_open() == next_f);
 
     // All-zero state guard: never stays stuck at 0.
     keel::u32 zeros[keel::random::Mt19937::kStateSize] = {};
-    mt_restored.set_state(keel::ArrayRef<keel::u32>(zeros, keel::random::Mt19937::kStateSize), 0);
+    CHECK(mt_restored.set_state(keel::ArrayRef<keel::u32>(zeros, keel::random::Mt19937::kStateSize), 0).is_ok());
     bool nonzero = false;
     for (keel::usize i = 0; i < 16; ++i) {
         if (mt_restored.next_u32() != 0u) nonzero = true;
@@ -290,6 +293,30 @@ void test_continuous_distributions() {
     CHECK(s_wbl.min_val > 0.0);
     CHECK(keel::abs(s_wbl.mean - 2.658680776) < 0.025);
     CHECK(keel::abs(s_wbl.variance - 1.931416597) < 0.05);
+
+    // f32 counterparts smoke & moment checks.
+    for (keel::usize i = 0; i < 1000; ++i) {
+        const keel::f32 uo32 = keel::random::uniform_f32_open(rng);
+        CHECK(uo32 > 0.0f && uo32 < 1.0f);
+    }
+    auto s_exp32 = collect_stats(20000, [&]() { return keel::random::exponential_f32(rng, 2.0f); });
+    CHECK(keel::abs(s_exp32.mean - 0.5) < 0.02);
+    auto s_gam32 = collect_stats(20000, [&]() { return keel::random::gamma_f32(rng, 3.0f, 2.0f); });
+    CHECK(keel::abs(s_gam32.mean - 6.0) < 0.1);
+    auto s_beta32 = collect_stats(20000, [&]() { return keel::random::beta_f32(rng, 2.0f, 2.0f); });
+    CHECK(keel::abs(s_beta32.mean - 0.5) < 0.02);
+    auto s_ln32 = collect_stats(20000, [&]() { return keel::random::lognormal_f32(rng, 0.0f, 0.5f); });
+    CHECK(s_ln32.min_val > 0.0);
+    auto s_chi32 = collect_stats(20000, [&]() { return keel::random::chi_squared_f32(rng, 4.0f); });
+    CHECK(keel::abs(s_chi32.mean - 4.0) < 0.1);
+    auto s_t32 = collect_stats(20000, [&]() { return keel::random::student_t_f32(rng, 8.0f); });
+    CHECK(keel::abs(s_t32.mean) < 0.05);
+    auto s_wbl32 = collect_stats(20000, [&]() { return keel::random::weibull_f32(rng, 2.0f, 1.0f); });
+    CHECK(s_wbl32.min_val > 0.0);
+
+    const keel::f32 wf32[3] = {1.0f, 3.0f, 6.0f};
+    const keel::usize didx32 = keel::random::discrete_index(rng, keel::ArrayRef<keel::f32>(wf32, 3));
+    CHECK(didx32 < 3);
 }
 
 void test_discrete_and_combinatorial() {

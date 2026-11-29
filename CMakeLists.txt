@@ -16,7 +16,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        4b37783925fe7af7a64daaff90f268df267fbbf3
+        GIT_TAG        cb3ae76d5e77343d164c51ddd2240ed1b891df9c
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -25,9 +25,6 @@ add_library(keel_random STATIC src/random.cpp)
 add_library(keel::random ALIAS keel_random)
 
 target_link_libraries(keel_random PUBLIC keel::keel)
-if(WIN32)
-    target_link_libraries(keel_random PRIVATE bcrypt)
-endif()
 
 target_compile_features(keel_random PUBLIC cxx_std_20)
 set_target_properties(keel_random PROPERTIES

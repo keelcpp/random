@@ -4,25 +4,20 @@
 #include "keel/core.h"
 #include "keel/error.h"
 #include "keel/math.h"
+#include "keel/os_random.h"
 #include "keel/ref.h"
 #include "keel/result.h"
+#include "keel/static_array.h"
 
 namespace keel::random {
 
 // ============================================================================
-// 1. OS Cryptographic Entropy
+// 1. OS Cryptographic Entropy (re-exported from keel core)
 // ============================================================================
 
-/// Fill `out` with cryptographically strong random bytes from the OS CSPRNG
-/// (BCryptGenRandom on Windows, arc4random_buf on Apple/BSD, getrandom with
-/// /dev/urandom fallback on Linux/POSIX).
-[[nodiscard]] Error os_random_bytes(MutArrayRef<u8> out) noexcept;
-
-/// Draw a cryptographically strong 64-bit unsigned integer from the OS CSPRNG.
-[[nodiscard]] Result<u64, Error> os_random_u64() noexcept;
-
-/// Draw a cryptographically strong 32-bit unsigned integer from the OS CSPRNG.
-[[nodiscard]] Result<u32, Error> os_random_u32() noexcept;
+using keel::os_random_bytes;
+using keel::os_random_u32;
+using keel::os_random_u64;
 
 // ============================================================================
 // 2. Deterministic Pseudo-Random Number Generators
@@ -88,8 +83,8 @@ struct Xoshiro256PlusPlus {
     }
 
     [[nodiscard]] static Result<Xoshiro256PlusPlus> from_os() noexcept {
-        u8 buf[32] = {};
-        const Error err = os_random_bytes(MutArrayRef<u8>(buf, 32));
+        StaticArray<u8, 32> buf{};
+        const Error err = os_random_bytes(buf.as_mut_ref());
         if (err.is_err()) {
             return err;
         }
@@ -98,7 +93,8 @@ struct Xoshiro256PlusPlus {
                    (as<u64>(p[3]) << 24) | (as<u64>(p[4]) << 32) | (as<u64>(p[5]) << 40) |
                    (as<u64>(p[6]) << 48) | (as<u64>(p[7]) << 56);
         };
-        return Xoshiro256PlusPlus(load_u64(buf + 0), load_u64(buf + 8), load_u64(buf + 16), load_u64(buf + 24));
+        return Xoshiro256PlusPlus(load_u64(buf.data() + 0), load_u64(buf.data() + 8),
+                                  load_u64(buf.data() + 16), load_u64(buf.data() + 24));
     }
 
     [[nodiscard]] constexpr u64 next_u64() noexcept {
@@ -127,20 +123,20 @@ struct Xoshiro256PlusPlus {
 
     /// Advance the generator state by 2^128 calls to next_u64().
     constexpr void jump() noexcept {
-        constexpr u64 kJump[4] = {
-            0x180ec6d33cfd0abaULL, 0xd5a61266f0c9392cULL, 0xa9582618e03fc9aaULL, 0x39abdc4529b1661cULL};
+        constexpr StaticArray<u64, 4> kJump{{
+            0x180ec6d33cfd0abaULL, 0xd5a61266f0c9392cULL, 0xa9582618e03fc9aaULL, 0x39abdc4529b1661cULL}};
         apply_jump(kJump);
     }
 
     /// Advance the generator state by 2^192 calls to next_u64().
     constexpr void long_jump() noexcept {
-        constexpr u64 kLongJump[4] = {
-            0x76e15d3efefdcbbfULL, 0xc5004e441c522fb3ULL, 0x77710069854ee241ULL, 0x39109bb02acbe635ULL};
+        constexpr StaticArray<u64, 4> kLongJump{{
+            0x76e15d3efefdcbbfULL, 0xc5004e441c522fb3ULL, 0x77710069854ee241ULL, 0x39109bb02acbe635ULL}};
         apply_jump(kLongJump);
     }
 
 private:
-    constexpr void apply_jump(const u64 poly[4]) noexcept {
+    constexpr void apply_jump(const StaticArray<u64, 4>& poly) noexcept {
         u64 s0 = 0;
         u64 s1 = 0;
         u64 s2 = 0;
@@ -235,17 +231,17 @@ struct Mt19937 {
 
     [[nodiscard]] u32 operator()() noexcept { return next_u32(); }
 
-    /// Copy the internal 624-word state and cursor index [0..624].
-    void get_state(MutArrayRef<u32> out_state, usize& out_index) const noexcept;
+    /// Copy the internal 624-word state into `out_state` (size >= kStateSize) and cursor index [0..624].
+    Error get_state(MutArrayRef<u32> out_state, usize& out_index) const noexcept;
 
-    /// Restore state; guards against the absorbing all-zero state.
-    void set_state(ArrayRef<u32> in_state, usize in_index) noexcept;
+    /// Restore state from `in_state` (size >= kStateSize); guards against the absorbing all-zero state.
+    Error set_state(ArrayRef<u32> in_state, usize in_index) noexcept;
 
 private:
     void twist() noexcept;
 
-    u32 mt_[kStateSize] = {};
-    usize mti_ = kStateSize;
+    StaticArray<u32, kStateSize> m_mt{};
+    usize m_mti = kStateSize;
 };
 
 using DefaultRng = Xoshiro256PlusPlus;
@@ -259,8 +255,8 @@ namespace random_detail {
 // 256-layer Marsaglia-Tsang Ziggurat tables for N(0, 1) (r = 3.6541528853610088).
 // kZigguratX[0] = 0.0; kZigguratX[k+1] is the right endpoint of strip k (0..254),
 // and kZigguratX[256] = v / f(r) is the virtual width of the base/tail strip.
-extern const f64 kZigguratX[257];
-extern const f64 kZigguratF[257];
+extern const StaticArray<f64, 257> kZigguratX;
+extern const StaticArray<f64, 257> kZigguratF;
 
 // Portable 64x64 -> 128-bit unsigned multiplication (zero compiler extensions).
 constexpr void mul_u64_hi_lo(u64 a, u64 b, u64& hi, u64& lo) noexcept {
@@ -408,6 +404,17 @@ template <typename G>
         return rng.next_f32();
     } else {
         return as<f32>(random_detail::draw_u32(rng) >> 8) * (1.0f / 16777216.0f);
+    }
+}
+
+/// Strictly positive uniform float in (0, 1) with 24-bit precision.
+template <typename G>
+[[nodiscard]] inline f32 uniform_f32_open(G& rng) noexcept {
+    for (;;) {
+        const u32 bits = random_detail::draw_u32(rng) >> 8;
+        if (bits != 0u) {
+            return as<f32>(bits) * (1.0f / 16777216.0f);
+        }
     }
 }
 
@@ -615,6 +622,48 @@ template <typename G>
     return scale * keel::pow(-keel::log(uniform_f64_open(rng)), 1.0 / shape);
 }
 
+/// Log-normal float distribution: exp(mu + sigma * N(0, 1)).
+template <typename G>
+[[nodiscard]] inline f32 lognormal_f32(G& rng, f32 mu = 0.0f, f32 sigma = 1.0f) noexcept {
+    return as<f32>(lognormal_f64(rng, as<f64>(mu), as<f64>(sigma)));
+}
+
+/// Exponential float distribution with rate parameter `rate > 0` (mean = 1 / rate).
+template <typename G>
+[[nodiscard]] inline f32 exponential_f32(G& rng, f32 rate = 1.0f) noexcept {
+    return as<f32>(exponential_f64(rng, as<f64>(rate)));
+}
+
+/// Gamma(shape, scale) float distribution.
+template <typename G>
+[[nodiscard]] inline f32 gamma_f32(G& rng, f32 shape, f32 scale = 1.0f) noexcept {
+    return as<f32>(gamma_f64(rng, as<f64>(shape), as<f64>(scale)));
+}
+
+/// Beta(a, b) float distribution on [0, 1] for a > 0, b > 0.
+template <typename G>
+[[nodiscard]] inline f32 beta_f32(G& rng, f32 a, f32 b) noexcept {
+    return as<f32>(beta_f64(rng, as<f64>(a), as<f64>(b)));
+}
+
+/// Chi-squared float distribution with `df > 0` degrees of freedom.
+template <typename G>
+[[nodiscard]] inline f32 chi_squared_f32(G& rng, f32 df) noexcept {
+    return as<f32>(chi_squared_f64(rng, as<f64>(df)));
+}
+
+/// Student's t float distribution with `df > 0` degrees of freedom.
+template <typename G>
+[[nodiscard]] inline f32 student_t_f32(G& rng, f32 df) noexcept {
+    return as<f32>(student_t_f64(rng, as<f64>(df)));
+}
+
+/// Weibull float distribution with `shape > 0` (k) and `scale > 0` (lambda).
+template <typename G>
+[[nodiscard]] inline f32 weibull_f32(G& rng, f32 shape, f32 scale = 1.0f) noexcept {
+    return as<f32>(weibull_f64(rng, as<f64>(shape), as<f64>(scale)));
+}
+
 // ============================================================================
 // 6. Discrete & Combinatorial Distributions
 // ============================================================================
@@ -820,6 +869,40 @@ template <typename G>
     f64 accum = 0.0;
     for (usize i = 0; i < weights.size(); ++i) {
         const f64 w = weights[i];
+        if (w > 0.0 && keel::is_finite(w)) {
+            accum += w * inv_max;
+            if (target < accum) return i;
+        }
+    }
+    return last_positive;
+}
+
+/// Discrete categorical draw from non-negative float `weights`.
+template <typename G>
+[[nodiscard]] inline usize discrete_index(G& rng, ArrayRef<f32> weights) noexcept {
+    if (weights.empty()) return 0;
+    f64 max_w = 0.0;
+    usize last_positive = 0;
+    for (usize i = 0; i < weights.size(); ++i) {
+        const f64 w = as<f64>(weights[i]);
+        if (w > 0.0 && keel::is_finite(w)) {
+            if (w > max_w) max_w = w;
+            last_positive = i;
+        }
+    }
+    if (!(max_w > 0.0)) return 0;
+    const f64 inv_max = 1.0 / max_w;
+    f64 total = 0.0;
+    for (usize i = 0; i < weights.size(); ++i) {
+        const f64 w = as<f64>(weights[i]);
+        if (w > 0.0 && keel::is_finite(w)) {
+            total += w * inv_max;
+        }
+    }
+    const f64 target = uniform_f64(rng) * total;
+    f64 accum = 0.0;
+    for (usize i = 0; i < weights.size(); ++i) {
+        const f64 w = as<f64>(weights[i]);
         if (w > 0.0 && keel::is_finite(w)) {
             accum += w * inv_max;
             if (target < accum) return i;

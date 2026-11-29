@@ -1,135 +1,9 @@
 #include "keel/random.h"
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <bcrypt.h>
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
-#include <stdlib.h>
-#else
-#include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-#if defined(__linux__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__)
-#include <sys/random.h>
-#endif
-#endif
-
 namespace keel::random {
 
 // ============================================================================
-// 1. OS Cryptographic Entropy
-// ============================================================================
-
-Error os_random_bytes(MutArrayRef<u8> out) noexcept {
-    if (out.empty()) {
-        return Error::ok();
-    }
-
-#if defined(_WIN32)
-    u8* ptr = out.data();
-    usize remaining = out.size();
-    while (remaining > 0) {
-        const ULONG chunk = (remaining > 0x7FFFFFFFu) ? 0x7FFFFFFFu : static_cast<ULONG>(remaining);
-        const NTSTATUS status = BCryptGenRandom(nullptr, ptr, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-        if (status < 0) {
-            return Error{ErrorCode::IoError, as<i32>(status)};
-        }
-        ptr += chunk;
-        remaining -= chunk;
-    }
-    return Error::ok();
-
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
-    arc4random_buf(out.data(), out.size());
-    return Error::ok();
-
-#else
-    u8* ptr = out.data();
-    usize remaining = out.size();
-
-#if defined(__linux__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__)
-    bool use_urandom = false;
-    while (remaining > 0) {
-        const isize n = as<isize>(::getrandom(ptr, remaining, 0));
-        if (n > 0) {
-            ptr += as<usize>(n);
-            remaining -= as<usize>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n < 0 && errno == ENOSYS) {
-            use_urandom = true;
-            break;
-        }
-        return Error{ErrorCode::IoError, as<i32>(errno)};
-    }
-    if (!use_urandom) {
-        return Error::ok();
-    }
-#endif
-
-    i32 fd = -1;
-    do {
-        fd = as<i32>(::open("/dev/urandom", O_RDONLY | O_CLOEXEC));
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        return Error{ErrorCode::IoError, as<i32>(errno)};
-    }
-
-    while (remaining > 0) {
-        const isize n = as<isize>(::read(fd, ptr, remaining));
-        if (n > 0) {
-            ptr += as<usize>(n);
-            remaining -= as<usize>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        const i32 err = (n < 0) ? as<i32>(errno) : 0;
-        ::close(fd);
-        return Error{ErrorCode::IoError, err};
-    }
-
-    ::close(fd);
-    return Error::ok();
-#endif
-}
-
-Result<u64, Error> os_random_u64() noexcept {
-    u8 buf[8] = {};
-    const Error err = os_random_bytes(MutArrayRef<u8>(buf, 8));
-    if (err.is_err()) {
-        return err;
-    }
-    const u64 val = as<u64>(buf[0]) | (as<u64>(buf[1]) << 8) | (as<u64>(buf[2]) << 16) |
-                    (as<u64>(buf[3]) << 24) | (as<u64>(buf[4]) << 32) |
-                    (as<u64>(buf[5]) << 40) | (as<u64>(buf[6]) << 48) |
-                    (as<u64>(buf[7]) << 56);
-    return val;
-}
-
-Result<u32, Error> os_random_u32() noexcept {
-    u8 buf[4] = {};
-    const Error err = os_random_bytes(MutArrayRef<u8>(buf, 4));
-    if (err.is_err()) {
-        return err;
-    }
-    const u32 val = as<u32>(buf[0]) | (as<u32>(buf[1]) << 8) | (as<u32>(buf[2]) << 16) |
-                    (as<u32>(buf[3]) << 24);
-    return val;
-}
-
-// ============================================================================
-// 2. Mt19937 (Matsumoto-Nishimura 1998)
+// 1. Mt19937 (Matsumoto-Nishimura 1998)
 // ============================================================================
 
 namespace {
@@ -145,11 +19,11 @@ Mt19937::Mt19937(u32 s) noexcept {
 }
 
 void Mt19937::seed(u32 s) noexcept {
-    mt_[0] = s;
+    m_mt[0] = s;
     for (usize i = 1; i < kMtN; ++i) {
-        mt_[i] = 1812433253u * (mt_[i - 1] ^ (mt_[i - 1] >> 30)) + as<u32>(i);
+        m_mt[i] = 1812433253u * (m_mt[i - 1] ^ (m_mt[i - 1] >> 30)) + as<u32>(i);
     }
-    mti_ = kMtN;
+    m_mti = kMtN;
 }
 
 void Mt19937::seed_array(ArrayRef<u32> key) noexcept {
@@ -162,11 +36,11 @@ void Mt19937::seed_array(ArrayRef<u32> key) noexcept {
     usize j = 0;
     usize k = (kMtN > key.size()) ? kMtN : key.size();
     for (; k > 0; --k) {
-        mt_[i] = (mt_[i] ^ ((mt_[i - 1] ^ (mt_[i - 1] >> 30)) * 1664525u)) + key[j] + as<u32>(j);
+        m_mt[i] = (m_mt[i] ^ ((m_mt[i - 1] ^ (m_mt[i - 1] >> 30)) * 1664525u)) + key[j] + as<u32>(j);
         ++i;
         ++j;
         if (i >= kMtN) {
-            mt_[0] = mt_[kMtN - 1];
+            m_mt[0] = m_mt[kMtN - 1];
             i = 1;
         }
         if (j >= key.size()) {
@@ -174,38 +48,38 @@ void Mt19937::seed_array(ArrayRef<u32> key) noexcept {
         }
     }
     for (k = kMtN - 1; k > 0; --k) {
-        mt_[i] = (mt_[i] ^ ((mt_[i - 1] ^ (mt_[i - 1] >> 30)) * 1566083941u)) - as<u32>(i);
+        m_mt[i] = (m_mt[i] ^ ((m_mt[i - 1] ^ (m_mt[i - 1] >> 30)) * 1566083941u)) - as<u32>(i);
         ++i;
         if (i >= kMtN) {
-            mt_[0] = mt_[kMtN - 1];
+            m_mt[0] = m_mt[kMtN - 1];
             i = 1;
         }
     }
-    mt_[0] = kMtUpperMask; // Assures non-zero initial array.
-    mti_ = kMtN;
+    m_mt[0] = kMtUpperMask; // Assures non-zero initial array.
+    m_mti = kMtN;
 }
 
 void Mt19937::twist() noexcept {
     static constexpr u32 kMag01[2] = {0u, kMtMatrixA};
     usize kk = 0;
     for (; kk < kMtN - kMtM; ++kk) {
-        const u32 y = (mt_[kk] & kMtUpperMask) | (mt_[kk + 1] & kMtLowerMask);
-        mt_[kk] = mt_[kk + kMtM] ^ (y >> 1) ^ kMag01[y & 1u];
+        const u32 y = (m_mt[kk] & kMtUpperMask) | (m_mt[kk + 1] & kMtLowerMask);
+        m_mt[kk] = m_mt[kk + kMtM] ^ (y >> 1) ^ kMag01[y & 1u];
     }
     for (; kk < kMtN - 1; ++kk) {
-        const u32 y = (mt_[kk] & kMtUpperMask) | (mt_[kk + 1] & kMtLowerMask);
-        mt_[kk] = mt_[kk + (kMtM - kMtN)] ^ (y >> 1) ^ kMag01[y & 1u];
+        const u32 y = (m_mt[kk] & kMtUpperMask) | (m_mt[kk + 1] & kMtLowerMask);
+        m_mt[kk] = m_mt[kk + (kMtM - kMtN)] ^ (y >> 1) ^ kMag01[y & 1u];
     }
-    const u32 y = (mt_[kMtN - 1] & kMtUpperMask) | (mt_[0] & kMtLowerMask);
-    mt_[kMtN - 1] = mt_[kMtM - 1] ^ (y >> 1) ^ kMag01[y & 1u];
-    mti_ = 0;
+    const u32 y = (m_mt[kMtN - 1] & kMtUpperMask) | (m_mt[0] & kMtLowerMask);
+    m_mt[kMtN - 1] = m_mt[kMtM - 1] ^ (y >> 1) ^ kMag01[y & 1u];
+    m_mti = 0;
 }
 
 u32 Mt19937::next_u32() noexcept {
-    if (mti_ >= kMtN) {
+    if (m_mti >= kMtN) {
         twist();
     }
-    u32 y = mt_[mti_++];
+    u32 y = m_mt[m_mti++];
     y ^= (y >> 11);
     y ^= (y << 7) & 0x9d2c5680u;
     y ^= (y << 15) & 0xefc60000u;
@@ -243,39 +117,42 @@ f32 Mt19937::next_f32() noexcept {
     return as<f32>(next_u32() >> 8) * (1.0f / 16777216.0f);
 }
 
-void Mt19937::get_state(MutArrayRef<u32> out_state, usize& out_index) const noexcept {
-    const usize count = (out_state.size() < kMtN) ? out_state.size() : kMtN;
-    for (usize i = 0; i < count; ++i) {
-        out_state[i] = mt_[i];
+Error Mt19937::get_state(MutArrayRef<u32> out_state, usize& out_index) const noexcept {
+    if (out_state.size() < kMtN) {
+        return ErrorCode::InvalidArgument;
     }
-    out_index = mti_;
+    for (usize i = 0; i < kMtN; ++i) {
+        out_state[i] = m_mt[i];
+    }
+    out_index = m_mti;
+    return Error::ok();
 }
 
-void Mt19937::set_state(ArrayRef<u32> in_state, usize in_index) noexcept {
-    if (in_state.size() < kMtN) {
-        seed(5489u);
-        return;
+Error Mt19937::set_state(ArrayRef<u32> in_state, usize in_index) noexcept {
+    if (in_state.size() < kMtN || in_index > kMtN) {
+        return ErrorCode::InvalidArgument;
     }
     bool any_non_zero = ((in_state[0] & kMtUpperMask) != 0u);
     for (usize i = 0; i < kMtN; ++i) {
-        mt_[i] = in_state[i];
+        m_mt[i] = in_state[i];
         if (i > 0 && in_state[i] != 0u) {
             any_non_zero = true;
         }
     }
     if (!any_non_zero) {
-        mt_[0] = kMtUpperMask; // Prevent absorbing all-zero MT19937 state.
+        m_mt[0] = kMtUpperMask; // Prevent absorbing all-zero MT19937 state.
     }
-    mti_ = (in_index > kMtN) ? kMtN : in_index;
+    m_mti = in_index;
+    return Error::ok();
 }
 
 // ============================================================================
-// 3. 256-Layer Marsaglia-Tsang Ziggurat Tables for N(0, 1)
+// 2. 256-Layer Marsaglia-Tsang Ziggurat Tables for N(0, 1)
 // ============================================================================
 
 namespace random_detail {
 
-const f64 kZigguratX[257] = {
+const StaticArray<f64, 257> kZigguratX = {{
     0x0.0p+0, 0x1.b8d0be3fdf611p-3, 0x1.250af3c2c5b75p-2, 0x1.57cb938443b37p-2,
     0x1.801fce82fa6ecp-2, 0x1.a230c2e4cd0a4p-2, 0x1.c004d2f3861e9p-2, 0x1.dac2f5a747259p-2,
     0x1.f32482d4cd5bep-2, 0x1.04d32278ebba4p-1, 0x1.0f5053b025d3fp-1, 0x1.192a697413673p-1,
@@ -341,9 +218,9 @@ const f64 kZigguratX[257] = {
     0x1.7d42df4d6ce84p+1, 0x1.839030529f22bp+1, 0x1.8ab0fbfaa7c0cp+1, 0x1.92ee0946f4494p+1,
     0x1.9cbee014057a7p+1, 0x1.a8fdc78947763p+1, 0x1.b981f3878fdadp+1, 0x1.d3bb48209ad36p+1,
     0x1.f493b7815d98bp+1,
-};
+}};
 
-const f64 kZigguratF[257] = {
+const StaticArray<f64, 257> kZigguratF = {{
     0x1.0000000000000p+0, 0x1.f446ac979f090p-1, 0x1.eb7545b6ca91ep-1, 0x1.e3f11e027f07ep-1,
     0x1.dd36fa704de9bp-1, 0x1.d70920657bcf6p-1, 0x1.d144978a119dfp-1, 0x1.cbd33a8a72df1p-1,
     0x1.c6a5ecea97880p-1, 0x1.c1b1cd9eebaeep-1, 0x1.bceeb4ee1dc84p-1, 0x1.b85653a8ff554p-1,
@@ -409,7 +286,7 @@ const f64 kZigguratF[257] = {
     0x1.841040d8da4bbp-7, 0x1.4eb96421ad029p-7, 0x1.1a59229952fc7p-7, 0x1.ce160f8ec684dp-8,
     0x1.69ea8d90cb884p-8, 0x1.08a1f03b0b1bfp-8, 0x1.55f9f43c1b08cp-9, 0x1.4a605b6b9f6f0p-10,
     0x1.f4a946f1383a9p-12,
-};
+}};
 
 } // namespace random_detail
 
