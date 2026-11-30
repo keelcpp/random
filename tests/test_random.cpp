@@ -140,9 +140,10 @@ void test_mt19937_vectors() {
 
     // State save & restore round-trip.
     keel::u32 state[keel::random::Mt19937::kStateSize] = {};
-    keel::usize idx = 0;
-    CHECK(!mt.get_state(keel::MutArrayRef<keel::u32>(state, 10), idx).is_ok());
-    CHECK(mt.get_state(keel::MutArrayRef<keel::u32>(state, keel::random::Mt19937::kStateSize), idx).is_ok());
+    CHECK(!mt.get_state(keel::MutArrayRef<keel::u32>(state, 10)).is_ok());
+    const auto idx_res = mt.get_state(keel::MutArrayRef<keel::u32>(state, keel::random::Mt19937::kStateSize));
+    CHECK(idx_res.is_ok());
+    const keel::usize idx = *idx_res;
     const keel::u32 next_a = mt.next_u32();
     const keel::f64 next_f = mt.next_f64_open();
 
@@ -315,8 +316,8 @@ void test_continuous_distributions() {
     CHECK(s_wbl32.min_val > 0.0);
 
     const keel::f32 wf32[3] = {1.0f, 3.0f, 6.0f};
-    const keel::usize didx32 = keel::random::discrete_index(rng, keel::ArrayRef<keel::f32>(wf32, 3));
-    CHECK(didx32 < 3);
+    const auto didx32 = keel::random::discrete_index(rng, keel::ArrayRef<keel::f32>(wf32, 3));
+    CHECK(didx32.is_ok() && *didx32 < 3);
 }
 
 void test_discrete_and_combinatorial() {
@@ -369,9 +370,9 @@ void test_discrete_and_combinatorial() {
     const keel::f64 weights[4] = {1.0, 2.0, 3.0, 4.0};
     keel::u64 hist[4] = {};
     for (keel::usize i = 0; i < 100000; ++i) {
-        const keel::usize idx = keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>(weights, 4));
-        CHECK(idx < 4);
-        ++hist[idx];
+        const auto idx = keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>(weights, 4));
+        CHECK(idx.is_ok() && *idx < 4);
+        ++hist[*idx];
     }
     CHECK(keel::abs(keel::as<keel::f64>(hist[0]) / 100000.0 - 0.1) < 0.005);
     CHECK(keel::abs(keel::as<keel::f64>(hist[1]) / 100000.0 - 0.2) < 0.005);
@@ -417,22 +418,22 @@ void test_nan_inf_and_extreme_bounds() {
     const keel::f64 inf = keel::Limits<keel::f64>::infinity();
 
     // NaN & Inf must NEVER hang or produce UB in any distribution!
-    CHECK(keel::random::exponential_f64(rng, nan) == 0.0);
-    CHECK(keel::random::exponential_f64(rng, inf) == 0.0);
-    CHECK(keel::random::exponential_f64(rng, -1.0) == 0.0);
-    CHECK(keel::random::gamma_f64(rng, nan, 1.0) == 0.0);
-    CHECK(keel::random::gamma_f64(rng, inf, 1.0) == 0.0);
-    CHECK(keel::random::gamma_f64(rng, 2.0, nan) == 0.0);
-    CHECK(keel::random::gamma_f64(rng, 2.0, inf) == 0.0);
-    CHECK(keel::random::beta_f64(rng, nan, 1.0) == 0.0);
-    CHECK(keel::random::beta_f64(rng, 1.0, nan) == 0.0);
-    CHECK(keel::random::beta_f64(rng, inf, 1.0) == 0.0);
-    CHECK(keel::random::chi_squared_f64(rng, nan) == 0.0);
-    CHECK(keel::random::chi_squared_f64(rng, inf) == 0.0);
-    CHECK(keel::random::student_t_f64(rng, nan) == 0.0);
-    CHECK(keel::random::student_t_f64(rng, inf) == 0.0);
-    CHECK(keel::random::weibull_f64(rng, nan, 1.0) == 0.0);
-    CHECK(keel::random::weibull_f64(rng, 1.0, nan) == 0.0);
+    CHECK(keel::is_nan(keel::random::exponential_f64(rng, nan)));
+    CHECK(keel::is_nan(keel::random::exponential_f64(rng, inf)));
+    CHECK(keel::is_nan(keel::random::exponential_f64(rng, -1.0)));
+    CHECK(keel::is_nan(keel::random::gamma_f64(rng, nan, 1.0)));
+    CHECK(keel::is_nan(keel::random::gamma_f64(rng, inf, 1.0)));
+    CHECK(keel::is_nan(keel::random::gamma_f64(rng, 2.0, nan)));
+    CHECK(keel::is_nan(keel::random::gamma_f64(rng, 2.0, inf)));
+    CHECK(keel::is_nan(keel::random::beta_f64(rng, nan, 1.0)));
+    CHECK(keel::is_nan(keel::random::beta_f64(rng, 1.0, nan)));
+    CHECK(keel::is_nan(keel::random::beta_f64(rng, inf, 1.0)));
+    CHECK(keel::is_nan(keel::random::chi_squared_f64(rng, nan)));
+    CHECK(keel::is_nan(keel::random::chi_squared_f64(rng, inf)));
+    CHECK(keel::is_nan(keel::random::student_t_f64(rng, nan)));
+    CHECK(keel::is_nan(keel::random::student_t_f64(rng, inf)));
+    CHECK(keel::is_nan(keel::random::weibull_f64(rng, nan, 1.0)));
+    CHECK(keel::is_nan(keel::random::weibull_f64(rng, 1.0, nan)));
     CHECK(keel::random::poisson_u64(rng, nan) == 0ULL);
     CHECK(keel::random::poisson_u64(rng, inf) == 0ULL);
     CHECK(keel::random::binomial_u64(rng, 100ULL, nan) == 0ULL);
@@ -450,15 +451,22 @@ void test_nan_inf_and_extreme_bounds() {
     const keel::u64 g_tiny = keel::random::geometric_u64(rng, 1e-12);
     CHECK(g_tiny > 1000000ULL && g_tiny < 1000000000000000ULL);
 
-    // Huge weights near DBL_MAX in discrete_index (overflow-safe scaling).
+    // Huge weights near DBL_MAX in discrete_index (overflow-safe scaling) + invalid weight guards.
     const keel::f64 huge_w[3] = {1e307, 2e307, 3e307};
     keel::u64 hcnt[3] = {};
     for (keel::usize i = 0; i < 6000; ++i) {
-        const keel::usize idx = keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>(huge_w, 3));
-        CHECK(idx < 3);
-        ++hcnt[idx];
+        const auto idx = keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>(huge_w, 3));
+        CHECK(idx.is_ok() && *idx < 3);
+        ++hcnt[*idx];
     }
     CHECK(hcnt[0] > 700 && hcnt[2] > 2600);
+    const keel::f64 bad_w1[2] = {1.0, -0.5};
+    const keel::f64 bad_w2[2] = {0.0, 0.0};
+    const keel::f64 bad_w3[2] = {1.0, nan};
+    CHECK(keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>()).is_err());
+    CHECK(keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>(bad_w1, 2)).is_err());
+    CHECK(keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>(bad_w2, 2)).is_err());
+    CHECK(keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>(bad_w3, 2)).is_err());
 }
 
 keel::i32 cli_dump_reference(keel::StringRef out_dir) {
@@ -541,7 +549,7 @@ keel::i32 cli_dump_reference(keel::StringRef out_dir) {
     dump_u64("geometric", [&]() { return geometric_u64(rng, 0.3); });
     dump_u64("geometric_tiny", [&]() { return geometric_u64(rng, 1e-4); });
     const keel::f64 w[5] = {0.1, 0.25, 0.05, 0.4, 0.2};
-    dump_u64("discrete", [&]() { return keel::as<keel::u64>(discrete_index(rng, keel::ArrayRef<keel::f64>(w, 5))); });
+    dump_u64("discrete", [&]() { return keel::as<keel::u64>(*discrete_index(rng, keel::ArrayRef<keel::f64>(w, 5))); });
     return 0;
 }
 

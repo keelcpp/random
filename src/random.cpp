@@ -117,15 +117,14 @@ f32 Mt19937::next_f32() noexcept {
     return as<f32>(next_u32() >> 8) * (1.0f / 16777216.0f);
 }
 
-Error Mt19937::get_state(MutArrayRef<u32> out_state, usize& out_index) const noexcept {
+Result<usize> Mt19937::get_state(MutArrayRef<u32> out_state) const noexcept {
     if (out_state.size() < kMtN) {
         return ErrorCode::InvalidArgument;
     }
     for (usize i = 0; i < kMtN; ++i) {
         out_state[i] = m_mt[i];
     }
-    out_index = m_mti;
-    return Error::ok();
+    return m_mti;
 }
 
 Error Mt19937::set_state(ArrayRef<u32> in_state, usize in_index) noexcept {

@@ -55,7 +55,7 @@ struct SplitMix64 {
 /// xoshiro256++: fast, high-quality 64-bit general-purpose PRNG with 256-bit
 /// state and exact jump functions for independent parallel streams.
 struct Xoshiro256PlusPlus {
-    u64 s[4] = {};
+    StaticArray<u64, 4> s{};
 
     constexpr Xoshiro256PlusPlus() noexcept { seed(0x9e3779b97f4a7c15ULL); }
     constexpr explicit Xoshiro256PlusPlus(u64 init_seed) noexcept { seed(init_seed); }
@@ -88,13 +88,14 @@ struct Xoshiro256PlusPlus {
         if (err.is_err()) {
             return err;
         }
-        auto load_u64 = [](const u8* p) noexcept -> u64 {
-            return as<u64>(p[0]) | (as<u64>(p[1]) << 8) | (as<u64>(p[2]) << 16) |
-                   (as<u64>(p[3]) << 24) | (as<u64>(p[4]) << 32) | (as<u64>(p[5]) << 40) |
-                   (as<u64>(p[6]) << 48) | (as<u64>(p[7]) << 56);
+        const ByteRef view = buf.as_ref();
+        auto load_u64 = [&view](usize off) noexcept -> u64 {
+            return as<u64>(view[off + 0]) | (as<u64>(view[off + 1]) << 8) |
+                   (as<u64>(view[off + 2]) << 16) | (as<u64>(view[off + 3]) << 24) |
+                   (as<u64>(view[off + 4]) << 32) | (as<u64>(view[off + 5]) << 40) |
+                   (as<u64>(view[off + 6]) << 48) | (as<u64>(view[off + 7]) << 56);
         };
-        return Xoshiro256PlusPlus(load_u64(buf.data() + 0), load_u64(buf.data() + 8),
-                                  load_u64(buf.data() + 16), load_u64(buf.data() + 24));
+        return Xoshiro256PlusPlus(load_u64(0), load_u64(8), load_u64(16), load_u64(24));
     }
 
     [[nodiscard]] constexpr u64 next_u64() noexcept {
@@ -231,11 +232,11 @@ struct Mt19937 {
 
     [[nodiscard]] u32 operator()() noexcept { return next_u32(); }
 
-    /// Copy the internal 624-word state into `out_state` (size >= kStateSize) and cursor index [0..624].
-    Error get_state(MutArrayRef<u32> out_state, usize& out_index) const noexcept;
+    /// Copy the internal 624-word state into `out_state` (size >= kStateSize) and return cursor index [0..624].
+    [[nodiscard]] Result<usize> get_state(MutArrayRef<u32> out_state) const noexcept;
 
     /// Restore state from `in_state` (size >= kStateSize); guards against the absorbing all-zero state.
-    Error set_state(ArrayRef<u32> in_state, usize in_index) noexcept;
+    [[nodiscard]] Error set_state(ArrayRef<u32> in_state, usize in_index) noexcept;
 
 private:
     void twist() noexcept;
@@ -313,7 +314,7 @@ template <typename G>
 
 // Accurate ln(k!) for all k >= 0 (< 1 ULP).
 [[nodiscard]] inline f64 log_factorial(u64 k) noexcept {
-    static constexpr f64 kSmallLogFact[33] = {
+    static constexpr StaticArray<f64, 33> kSmallLogFact{{
         0.00000000000000000000e+00, // 0!
         0.00000000000000000000e+00, // 1!
         6.93147180559945309417e-01, // 2!
@@ -347,9 +348,9 @@ template <typename G>
         7.46582363488301643855e+01, // 30!
         7.80922235533153106335e+01, // 31!
         8.15579594561150371785e+01, // 32!
-    };
+    }};
     if (k <= 32ULL) {
-        return kSmallLogFact[k];
+        return kSmallLogFact[as<usize>(k)];
     }
     const f64 x = as<f64>(k);
     const f64 inv = 1.0 / x;
@@ -539,17 +540,20 @@ template <typename G>
 }
 
 /// Exponential distribution with rate parameter `rate > 0` (mean = 1 / rate).
+/// Returns IEEE NaN for non-positive or non-finite `rate`.
 template <typename G>
 [[nodiscard]] inline f64 exponential_f64(G& rng, f64 rate = 1.0) noexcept {
-    if (!(rate > 0.0) || !keel::is_finite(rate)) return 0.0;
+    if (!(rate > 0.0) || !keel::is_finite(rate)) return Limits<f64>::quiet_nan();
     return -keel::log(uniform_f64_open(rng)) / rate;
 }
 
 /// Gamma(shape, scale) via Marsaglia-Tsang (shape >= 1) and Ahrens-Dieter boost
-/// (0 < shape < 1). Mean = shape * scale.
+/// (0 < shape < 1). Mean = shape * scale. Returns IEEE NaN for invalid parameters.
 template <typename G>
 [[nodiscard]] inline f64 gamma_f64(G& rng, f64 shape, f64 scale = 1.0) noexcept {
-    if (!(shape > 0.0) || !keel::is_finite(shape) || !(scale > 0.0) || !keel::is_finite(scale)) return 0.0;
+    if (!(shape > 0.0) || !keel::is_finite(shape) || !(scale > 0.0) || !keel::is_finite(scale)) {
+        return Limits<f64>::quiet_nan();
+    }
     if (shape < 1.0) {
         const f64 g = gamma_f64(rng, shape + 1.0, scale);
         const f64 u = uniform_f64_open(rng);
@@ -573,10 +577,12 @@ template <typename G>
     }
 }
 
-/// Beta(a, b) on [0, 1] for a > 0, b > 0.
+/// Beta(a, b) on [0, 1] for a > 0, b > 0. Returns IEEE NaN for invalid parameters.
 template <typename G>
 [[nodiscard]] inline f64 beta_f64(G& rng, f64 a, f64 b) noexcept {
-    if (!(a > 0.0) || !keel::is_finite(a) || !(b > 0.0) || !keel::is_finite(b)) return 0.0;
+    if (!(a > 0.0) || !keel::is_finite(a) || !(b > 0.0) || !keel::is_finite(b)) {
+        return Limits<f64>::quiet_nan();
+    }
     const f64 x = gamma_f64(rng, a, 1.0);
     const f64 y = gamma_f64(rng, b, 1.0);
     const f64 sum = x + y;
@@ -595,17 +601,17 @@ template <typename G>
     }
 }
 
-/// Chi-squared distribution with `df > 0` degrees of freedom.
+/// Chi-squared distribution with `df > 0` degrees of freedom. Returns IEEE NaN for invalid `df`.
 template <typename G>
 [[nodiscard]] inline f64 chi_squared_f64(G& rng, f64 df) noexcept {
-    if (!(df > 0.0) || !keel::is_finite(df)) return 0.0;
+    if (!(df > 0.0) || !keel::is_finite(df)) return Limits<f64>::quiet_nan();
     return gamma_f64(rng, 0.5 * df, 2.0);
 }
 
-/// Student's t distribution with `df > 0` degrees of freedom.
+/// Student's t distribution with `df > 0` degrees of freedom. Returns IEEE NaN for invalid `df`.
 template <typename G>
 [[nodiscard]] inline f64 student_t_f64(G& rng, f64 df) noexcept {
-    if (!(df > 0.0) || !keel::is_finite(df)) return 0.0;
+    if (!(df > 0.0) || !keel::is_finite(df)) return Limits<f64>::quiet_nan();
     const f64 z = normal_f64(rng);
     f64 v = chi_squared_f64(rng, df);
     if (v <= 0.0) {
@@ -615,10 +621,12 @@ template <typename G>
 }
 
 /// Weibull distribution with `shape > 0` (k) and `scale > 0` (lambda).
-/// CDF: F(x) = 1 - exp(-(x / scale)^shape).
+/// CDF: F(x) = 1 - exp(-(x / scale)^shape). Returns IEEE NaN for invalid parameters.
 template <typename G>
 [[nodiscard]] inline f64 weibull_f64(G& rng, f64 shape, f64 scale = 1.0) noexcept {
-    if (!(shape > 0.0) || !keel::is_finite(shape) || !(scale > 0.0) || !keel::is_finite(scale)) return 0.0;
+    if (!(shape > 0.0) || !keel::is_finite(shape) || !(scale > 0.0) || !keel::is_finite(scale)) {
+        return Limits<f64>::quiet_nan();
+    }
     return scale * keel::pow(-keel::log(uniform_f64_open(rng)), 1.0 / shape);
 }
 
@@ -842,26 +850,29 @@ template <typename G>
     return as<u64>(val);
 }
 
-/// Discrete categorical draw from non-negative `weights`.
-/// Returns an index in [0, weights.size()), or 0 if empty or all weights <= 0.
+/// Discrete categorical draw from non-negative finite `weights` with at least one positive weight.
+/// Returns `ErrorCode::InvalidArgument` if `weights` is empty, contains negative/non-finite values, or sums to zero.
 template <typename G>
-[[nodiscard]] inline usize discrete_index(G& rng, ArrayRef<f64> weights) noexcept {
-    if (weights.empty()) return 0;
+[[nodiscard]] inline Result<usize> discrete_index(G& rng, ArrayRef<f64> weights) noexcept {
+    if (weights.empty()) return ErrorCode::InvalidArgument;
     f64 max_w = 0.0;
     usize last_positive = 0;
     for (usize i = 0; i < weights.size(); ++i) {
         const f64 w = weights[i];
-        if (w > 0.0 && keel::is_finite(w)) {
+        if (!keel::is_finite(w) || w < 0.0) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (w > 0.0) {
             if (w > max_w) max_w = w;
             last_positive = i;
         }
     }
-    if (!(max_w > 0.0)) return 0;
+    if (!(max_w > 0.0)) return ErrorCode::InvalidArgument;
     const f64 inv_max = 1.0 / max_w;
     f64 total = 0.0;
     for (usize i = 0; i < weights.size(); ++i) {
         const f64 w = weights[i];
-        if (w > 0.0 && keel::is_finite(w)) {
+        if (w > 0.0) {
             total += w * inv_max;
         }
     }
@@ -869,7 +880,7 @@ template <typename G>
     f64 accum = 0.0;
     for (usize i = 0; i < weights.size(); ++i) {
         const f64 w = weights[i];
-        if (w > 0.0 && keel::is_finite(w)) {
+        if (w > 0.0) {
             accum += w * inv_max;
             if (target < accum) return i;
         }
@@ -877,25 +888,28 @@ template <typename G>
     return last_positive;
 }
 
-/// Discrete categorical draw from non-negative float `weights`.
+/// Discrete categorical draw from non-negative finite float `weights` with at least one positive weight.
 template <typename G>
-[[nodiscard]] inline usize discrete_index(G& rng, ArrayRef<f32> weights) noexcept {
-    if (weights.empty()) return 0;
+[[nodiscard]] inline Result<usize> discrete_index(G& rng, ArrayRef<f32> weights) noexcept {
+    if (weights.empty()) return ErrorCode::InvalidArgument;
     f64 max_w = 0.0;
     usize last_positive = 0;
     for (usize i = 0; i < weights.size(); ++i) {
         const f64 w = as<f64>(weights[i]);
-        if (w > 0.0 && keel::is_finite(w)) {
+        if (!keel::is_finite(w) || w < 0.0) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (w > 0.0) {
             if (w > max_w) max_w = w;
             last_positive = i;
         }
     }
-    if (!(max_w > 0.0)) return 0;
+    if (!(max_w > 0.0)) return ErrorCode::InvalidArgument;
     const f64 inv_max = 1.0 / max_w;
     f64 total = 0.0;
     for (usize i = 0; i < weights.size(); ++i) {
         const f64 w = as<f64>(weights[i]);
-        if (w > 0.0 && keel::is_finite(w)) {
+        if (w > 0.0) {
             total += w * inv_max;
         }
     }
@@ -903,7 +917,7 @@ template <typename G>
     f64 accum = 0.0;
     for (usize i = 0; i < weights.size(); ++i) {
         const f64 w = as<f64>(weights[i]);
-        if (w > 0.0 && keel::is_finite(w)) {
+        if (w > 0.0) {
             accum += w * inv_max;
             if (target < accum) return i;
         }
@@ -928,7 +942,7 @@ inline void shuffle(G& rng, MutArrayRef<T> data) noexcept {
 /// without replacement in random order (zero heap allocations).
 /// Returns the number of indices written into `out`.
 template <typename G>
-inline usize sample_indices(G& rng, usize n, MutArrayRef<usize> out) noexcept {
+[[nodiscard]] inline usize sample_indices(G& rng, usize n, MutArrayRef<usize> out) noexcept {
     const usize k = (n < out.size()) ? n : out.size();
     if (k == 0) return 0;
     for (usize i = 0; i < k; ++i) {
