@@ -287,6 +287,356 @@ const StaticArray<f64, 257> kZigguratF = {{
     0x1.f4a946f1383a9p-12,
 }};
 
+namespace {
+
+#if defined(_MSC_VER)
+#define KEEL_RANDOM_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define KEEL_RANDOM_NOINLINE __attribute__((noinline))
+#else
+#define KEEL_RANDOM_NOINLINE
+#endif
+
+constexpr f32 kInv24F = 1.0f / 16777216.0f;
+constexpr f64 kInv53D = 1.0 / 9007199254740992.0;
+constexpr f64 kInv52D = 1.0 / 4503599627370496.0;
+
+struct Xoshiro4x {
+    StaticArray<u64, 4> s0{};
+    StaticArray<u64, 4> s1{};
+    StaticArray<u64, 4> s2{};
+    StaticArray<u64, 4> s3{};
+
+    // Derive 4 statistically independent sub-streams from `rng` via SplitMix64
+    // while deterministically advancing `rng` along its canonical 2^256-1 orbit.
+    explicit Xoshiro4x(Xoshiro256PlusPlus& rng) noexcept {
+        for (usize lane = 0; lane < 4; ++lane) {
+            SplitMix64 sm(rng.next_u64());
+            s0[lane] = sm.next_u64();
+            s1[lane] = sm.next_u64();
+            s2[lane] = sm.next_u64();
+            s3[lane] = sm.next_u64();
+            if ((s0[lane] | s1[lane] | s2[lane] | s3[lane]) == 0ULL) {
+                s0[lane] = 0x9e3779b97f4a7c15ULL;
+            }
+        }
+    }
+
+    inline void next4(StaticArray<u64, 4>& out) noexcept {
+        for (usize l = 0; l < 4; ++l) {
+            const u64 a = s0[l];
+            const u64 d = s3[l];
+            out[l] = rotl(a + d, 23) + a;
+        }
+        for (usize l = 0; l < 4; ++l) {
+            const u64 t = s1[l] << 17;
+            s2[l] ^= s0[l];
+            s3[l] ^= s1[l];
+            s1[l] ^= s2[l];
+            s0[l] ^= s3[l];
+            s2[l] ^= t;
+            s3[l] = rotl(s3[l], 45);
+        }
+    }
+
+    [[nodiscard]] inline u64 next_lane(usize l) noexcept {
+        const u64 res = rotl(s0[l] + s3[l], 23) + s0[l];
+        const u64 t = s1[l] << 17;
+        s2[l] ^= s0[l];
+        s3[l] ^= s1[l];
+        s1[l] ^= s2[l];
+        s0[l] ^= s3[l];
+        s2[l] ^= t;
+        s3[l] = rotl(s3[l], 45);
+        return res;
+    }
+};
+
+[[nodiscard]] inline f64 draw_open_lane(Xoshiro4x& lanes, usize lane) noexcept {
+    for (;;) {
+        const u64 bits = lanes.next_lane(lane) >> 11;
+        if (bits != 0ULL) {
+            return as<f64>(bits) * kInv53D;
+        }
+    }
+}
+
+KEEL_RANDOM_NOINLINE f64 ziggurat_slow_lane(Xoshiro4x& lanes, usize lane, usize k, i64 u53, f64 z) noexcept {
+    for (;;) {
+        if (k == 255u) {
+            constexpr f64 kR = 0x1.d3bb48209ad36p+1;
+            constexpr f64 kInvR = 1.0 / kR;
+            for (;;) {
+                const f64 tx = -keel::log(draw_open_lane(lanes, lane)) * kInvR;
+                const f64 ty = -keel::log(draw_open_lane(lanes, lane));
+                if (ty + ty >= tx * tx) {
+                    return (u53 >= 0) ? (kR + tx) : -(kR + tx);
+                }
+            }
+        } else {
+            const f64 u = as<f64>(lanes.next_lane(lane) >> 11) * kInv53D;
+            const f64 y = (kZigguratF[k] - kZigguratF[k + 1]) * u;
+            if (y < keel::exp(-0.5 * z * z) - kZigguratF[k + 1]) {
+                return z;
+            }
+        }
+
+        const u64 bits = lanes.next_lane(lane);
+        k = as<usize>(bits >> 56);
+        u53 = as<i64>(bits & 0x001FFFFFFFFFFFFFULL) - (i64{1} << 52);
+        z = (as<f64>(u53) * kInv52D) * kZigguratX[k + 1];
+        if (keel::abs(z) < kZigguratX[k]) {
+            return z;
+        }
+    }
+}
+
+[[nodiscard]] inline f64 sample_ziggurat_bits(Xoshiro4x& lanes, usize lane, u64 bits) noexcept {
+    const usize k = as<usize>(bits >> 56);
+    const i64 u53 = as<i64>(bits & 0x001FFFFFFFFFFFFFULL) - (i64{1} << 52);
+    const f64 z = (as<f64>(u53) * kInv52D) * kZigguratX[k + 1];
+    if (keel::abs(z) < kZigguratX[k]) {
+        return z;
+    }
+    return ziggurat_slow_lane(lanes, lane, k, u53, z);
+}
+
+} // namespace
+
+void fill_uniform_xoshiro_f32(Xoshiro256PlusPlus& rng, MutArrayRef<f32> out, f32 low, f32 high) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    f32* dst = out.data();
+    if (!(low < high)) {
+        for (usize i = 0; i < n; ++i) {
+            dst[i] = low;
+        }
+        return;
+    }
+
+    const bool unit = (low == 0.0f && high == 1.0f);
+    const f32 max_below = keel::nextafter(high, low);
+    const f32 span = high - low;
+    const bool finite_span = keel::is_finite(span);
+
+    auto clamp_hi_f32 = [high, max_below](f32 v) noexcept -> f32 {
+        return (v < high) ? v : max_below;
+    };
+
+    if (n < 16) {
+        if (unit) {
+            for (usize i = 0; i < n; ++i) dst[i] = rng.next_f32();
+        } else if (finite_span) {
+            for (usize i = 0; i < n; ++i) dst[i] = clamp_hi_f32(low + span * rng.next_f32());
+        } else {
+            for (usize i = 0; i < n; ++i) {
+                const f32 u = rng.next_f32();
+                dst[i] = clamp_hi_f32((1.0f - u) * low + u * high);
+            }
+        }
+        return;
+    }
+
+    Xoshiro4x lanes(rng);
+    StaticArray<u64, 4> w{};
+    usize i = 0;
+
+    if (unit) {
+        for (; i + 8 <= n; i += 8) {
+            lanes.next4(w);
+            dst[i + 0] = as<f32>(as<u32>(w[0]) >> 8) * kInv24F;
+            dst[i + 1] = as<f32>(as<u32>(w[0] >> 32) >> 8) * kInv24F;
+            dst[i + 2] = as<f32>(as<u32>(w[1]) >> 8) * kInv24F;
+            dst[i + 3] = as<f32>(as<u32>(w[1] >> 32) >> 8) * kInv24F;
+            dst[i + 4] = as<f32>(as<u32>(w[2]) >> 8) * kInv24F;
+            dst[i + 5] = as<f32>(as<u32>(w[2] >> 32) >> 8) * kInv24F;
+            dst[i + 6] = as<f32>(as<u32>(w[3]) >> 8) * kInv24F;
+            dst[i + 7] = as<f32>(as<u32>(w[3] >> 32) >> 8) * kInv24F;
+        }
+        for (; i < n; ++i) {
+            dst[i] = as<f32>(as<u32>(lanes.next_lane(i & 3u) >> 32) >> 8) * kInv24F;
+        }
+    } else if (finite_span) {
+        const f32 scale = span * kInv24F;
+        for (; i + 8 <= n; i += 8) {
+            lanes.next4(w);
+            dst[i + 0] = clamp_hi_f32(low + scale * as<f32>(as<u32>(w[0]) >> 8));
+            dst[i + 1] = clamp_hi_f32(low + scale * as<f32>(as<u32>(w[0] >> 32) >> 8));
+            dst[i + 2] = clamp_hi_f32(low + scale * as<f32>(as<u32>(w[1]) >> 8));
+            dst[i + 3] = clamp_hi_f32(low + scale * as<f32>(as<u32>(w[1] >> 32) >> 8));
+            dst[i + 4] = clamp_hi_f32(low + scale * as<f32>(as<u32>(w[2]) >> 8));
+            dst[i + 5] = clamp_hi_f32(low + scale * as<f32>(as<u32>(w[2] >> 32) >> 8));
+            dst[i + 6] = clamp_hi_f32(low + scale * as<f32>(as<u32>(w[3]) >> 8));
+            dst[i + 7] = clamp_hi_f32(low + scale * as<f32>(as<u32>(w[3] >> 32) >> 8));
+        }
+        for (; i < n; ++i) {
+            const f32 u = as<f32>(as<u32>(lanes.next_lane(i & 3u) >> 32) >> 8) * kInv24F;
+            dst[i] = clamp_hi_f32(low + span * u);
+        }
+    } else {
+        for (; i < n; ++i) {
+            const f32 u = as<f32>(as<u32>(lanes.next_lane(i & 3u) >> 32) >> 8) * kInv24F;
+            dst[i] = clamp_hi_f32((1.0f - u) * low + u * high);
+        }
+    }
+}
+
+void fill_uniform_xoshiro_f64(Xoshiro256PlusPlus& rng, MutArrayRef<f64> out, f64 low, f64 high) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    f64* dst = out.data();
+    if (!(low < high)) {
+        for (usize i = 0; i < n; ++i) {
+            dst[i] = low;
+        }
+        return;
+    }
+
+    const bool unit = (low == 0.0 && high == 1.0);
+    const f64 max_below = keel::nextafter(high, low);
+    const f64 span = high - low;
+    const bool finite_span = keel::is_finite(span);
+
+    auto clamp_hi_f64 = [high, max_below](f64 v) noexcept -> f64 {
+        return (v < high) ? v : max_below;
+    };
+
+    if (n < 16) {
+        if (unit) {
+            for (usize i = 0; i < n; ++i) dst[i] = rng.next_f64();
+        } else if (finite_span) {
+            for (usize i = 0; i < n; ++i) dst[i] = clamp_hi_f64(low + span * rng.next_f64());
+        } else {
+            for (usize i = 0; i < n; ++i) {
+                const f64 u = rng.next_f64();
+                dst[i] = clamp_hi_f64((1.0 - u) * low + u * high);
+            }
+        }
+        return;
+    }
+
+    Xoshiro4x lanes(rng);
+    StaticArray<u64, 4> w{};
+    usize i = 0;
+
+    if (unit) {
+        for (; i + 4 <= n; i += 4) {
+            lanes.next4(w);
+            dst[i + 0] = as<f64>(w[0] >> 11) * kInv53D;
+            dst[i + 1] = as<f64>(w[1] >> 11) * kInv53D;
+            dst[i + 2] = as<f64>(w[2] >> 11) * kInv53D;
+            dst[i + 3] = as<f64>(w[3] >> 11) * kInv53D;
+        }
+        for (; i < n; ++i) {
+            dst[i] = as<f64>(lanes.next_lane(i & 3u) >> 11) * kInv53D;
+        }
+    } else if (finite_span) {
+        const f64 scale = span * kInv53D;
+        for (; i + 4 <= n; i += 4) {
+            lanes.next4(w);
+            dst[i + 0] = clamp_hi_f64(low + scale * as<f64>(w[0] >> 11));
+            dst[i + 1] = clamp_hi_f64(low + scale * as<f64>(w[1] >> 11));
+            dst[i + 2] = clamp_hi_f64(low + scale * as<f64>(w[2] >> 11));
+            dst[i + 3] = clamp_hi_f64(low + scale * as<f64>(w[3] >> 11));
+        }
+        for (; i < n; ++i) {
+            const f64 u = as<f64>(lanes.next_lane(i & 3u) >> 11) * kInv53D;
+            dst[i] = clamp_hi_f64(low + span * u);
+        }
+    } else {
+        for (; i < n; ++i) {
+            const f64 u = as<f64>(lanes.next_lane(i & 3u) >> 11) * kInv53D;
+            dst[i] = clamp_hi_f64((1.0 - u) * low + u * high);
+        }
+    }
+}
+
+void fill_normal_xoshiro_f32(Xoshiro256PlusPlus& rng, MutArrayRef<f32> out, f32 mean, f32 stddev) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    f32* dst = out.data();
+
+    if (n < 16) {
+        for (usize i = 0; i < n; ++i) {
+            dst[i] = mean + stddev * as<f32>(normal_f64(rng));
+        }
+        return;
+    }
+
+    Xoshiro4x lanes(rng);
+    StaticArray<u64, 4> w{};
+    usize i = 0;
+
+    if (mean == 0.0f && stddev == 1.0f) {
+        for (; i + 4 <= n; i += 4) {
+            lanes.next4(w);
+            dst[i + 0] = as<f32>(sample_ziggurat_bits(lanes, 0, w[0]));
+            dst[i + 1] = as<f32>(sample_ziggurat_bits(lanes, 1, w[1]));
+            dst[i + 2] = as<f32>(sample_ziggurat_bits(lanes, 2, w[2]));
+            dst[i + 3] = as<f32>(sample_ziggurat_bits(lanes, 3, w[3]));
+        }
+        for (; i < n; ++i) {
+            const usize lane = i & 3u;
+            dst[i] = as<f32>(sample_ziggurat_bits(lanes, lane, lanes.next_lane(lane)));
+        }
+    } else {
+        for (; i + 4 <= n; i += 4) {
+            lanes.next4(w);
+            dst[i + 0] = mean + stddev * as<f32>(sample_ziggurat_bits(lanes, 0, w[0]));
+            dst[i + 1] = mean + stddev * as<f32>(sample_ziggurat_bits(lanes, 1, w[1]));
+            dst[i + 2] = mean + stddev * as<f32>(sample_ziggurat_bits(lanes, 2, w[2]));
+            dst[i + 3] = mean + stddev * as<f32>(sample_ziggurat_bits(lanes, 3, w[3]));
+        }
+        for (; i < n; ++i) {
+            const usize lane = i & 3u;
+            dst[i] = mean + stddev * as<f32>(sample_ziggurat_bits(lanes, lane, lanes.next_lane(lane)));
+        }
+    }
+}
+
+void fill_normal_xoshiro_f64(Xoshiro256PlusPlus& rng, MutArrayRef<f64> out, f64 mean, f64 stddev) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    f64* dst = out.data();
+
+    if (n < 16) {
+        for (usize i = 0; i < n; ++i) {
+            dst[i] = mean + stddev * normal_f64(rng);
+        }
+        return;
+    }
+
+    Xoshiro4x lanes(rng);
+    StaticArray<u64, 4> w{};
+    usize i = 0;
+
+    if (mean == 0.0 && stddev == 1.0) {
+        for (; i + 4 <= n; i += 4) {
+            lanes.next4(w);
+            dst[i + 0] = sample_ziggurat_bits(lanes, 0, w[0]);
+            dst[i + 1] = sample_ziggurat_bits(lanes, 1, w[1]);
+            dst[i + 2] = sample_ziggurat_bits(lanes, 2, w[2]);
+            dst[i + 3] = sample_ziggurat_bits(lanes, 3, w[3]);
+        }
+        for (; i < n; ++i) {
+            const usize lane = i & 3u;
+            dst[i] = sample_ziggurat_bits(lanes, lane, lanes.next_lane(lane));
+        }
+    } else {
+        for (; i + 4 <= n; i += 4) {
+            lanes.next4(w);
+            dst[i + 0] = mean + stddev * sample_ziggurat_bits(lanes, 0, w[0]);
+            dst[i + 1] = mean + stddev * sample_ziggurat_bits(lanes, 1, w[1]);
+            dst[i + 2] = mean + stddev * sample_ziggurat_bits(lanes, 2, w[2]);
+            dst[i + 3] = mean + stddev * sample_ziggurat_bits(lanes, 3, w[3]);
+        }
+        for (; i < n; ++i) {
+            const usize lane = i & 3u;
+            dst[i] = mean + stddev * sample_ziggurat_bits(lanes, lane, lanes.next_lane(lane));
+        }
+    }
+}
+
 } // namespace random_detail
 
 } // namespace keel::random

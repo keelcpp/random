@@ -184,6 +184,160 @@ void test_minimal_urbg_interop() {
     CHECK(b < 100);
 }
 
+void test_batch_fill_generators() {
+    const keel::usize edge_sizes[] = {0, 1, 2, 7, 15, 16, 64, 512, 4096};
+    for (keel::usize sz : edge_sizes) {
+        keel::Array<keel::f32> u32_a(sz);
+        keel::Array<keel::f32> u32_b(sz);
+        keel::Array<keel::f64> u64_a(sz);
+        keel::Array<keel::f64> u64_b(sz);
+        keel::Array<keel::f32> n32_a(sz);
+        keel::Array<keel::f32> n32_b(sz);
+        keel::Array<keel::f64> n64_a(sz);
+        keel::Array<keel::f64> n64_b(sz);
+
+        keel::random::Xoshiro256PlusPlus r1(424242ULL);
+        keel::random::Xoshiro256PlusPlus r2(424242ULL);
+        const auto init_state = r1.s;
+
+        keel::random::fill_uniform(r1, u32_a.as_mut_ref(), -2.0f, 5.0f);
+        keel::random::fill_uniform(r2, u32_b.as_mut_ref(), -2.0f, 5.0f);
+        CHECK(r1.s == r2.s);
+        if (sz == 0) {
+            CHECK(r1.s == init_state);
+        } else {
+            CHECK(r1.s != init_state);
+        }
+        for (keel::usize i = 0; i < sz; ++i) {
+            CHECK(u32_a[i] == u32_b[i]);
+            CHECK(u32_a[i] >= -2.0f && u32_a[i] < 5.0f);
+        }
+
+        keel::random::fill_uniform(r1, u64_a.as_mut_ref(), -10.0, 20.0);
+        keel::random::fill_uniform(r2, u64_b.as_mut_ref(), -10.0, 20.0);
+        CHECK(r1.s == r2.s);
+        for (keel::usize i = 0; i < sz; ++i) {
+            CHECK(u64_a[i] == u64_b[i]);
+            CHECK(u64_a[i] >= -10.0 && u64_a[i] < 20.0);
+        }
+
+        keel::random::fill_normal(r1, n32_a.as_mut_ref(), 1.5f, 2.5f);
+        keel::random::fill_normal(r2, n32_b.as_mut_ref(), 1.5f, 2.5f);
+        CHECK(r1.s == r2.s);
+        for (keel::usize i = 0; i < sz; ++i) {
+            CHECK(n32_a[i] == n32_b[i]);
+            CHECK(keel::is_finite(n32_a[i]));
+        }
+
+        keel::random::fill_normal(r1, n64_a.as_mut_ref(), -3.0, 0.75);
+        keel::random::fill_normal(r2, n64_b.as_mut_ref(), -3.0, 0.75);
+        CHECK(r1.s == r2.s);
+        for (keel::usize i = 0; i < sz; ++i) {
+            CHECK(n64_a[i] == n64_b[i]);
+            CHECK(keel::is_finite(n64_a[i]));
+        }
+    }
+
+    // Consecutive batch calls must produce distinct streams (caller RNG advanced deterministically)
+    {
+        keel::random::Xoshiro256PlusPlus xo(9999ULL);
+        keel::Array<keel::f64> b1(64);
+        keel::Array<keel::f64> b2(64);
+        keel::random::fill_uniform(xo, b1.as_mut_ref());
+        keel::random::fill_uniform(xo, b2.as_mut_ref());
+        bool any_diff = false;
+        for (keel::usize i = 0; i < 64; ++i) {
+            CHECK(b1[i] >= 0.0 && b1[i] < 1.0);
+            CHECK(b2[i] >= 0.0 && b2[i] < 1.0);
+            if (b1[i] != b2[i]) any_diff = true;
+        }
+        CHECK(any_diff);
+    }
+
+    // Statistical moments on large batches for Xoshiro256PlusPlus, Pcg32, Mt19937, MinimalUrbg32
+    constexpr keel::usize kLarge = 100003;
+    {
+        keel::random::Xoshiro256PlusPlus xo(20261204ULL);
+        keel::Array<keel::f32> uf32(kLarge);
+        keel::Array<keel::f64> uf64(kLarge);
+        keel::Array<keel::f32> nf32(kLarge);
+        keel::Array<keel::f64> nf64(kLarge);
+
+        keel::random::fill_uniform(xo, uf32.as_mut_ref(), 2.0f, 8.0f);
+        keel::usize idx = 0;
+        auto st_uf32 = collect_stats(kLarge, [&]() { return uf32[idx++]; });
+        CHECK(st_uf32.min_val >= 2.0 && st_uf32.max_val < 8.0);
+        CHECK(keel::abs(st_uf32.mean - 5.0) < 0.04);
+        CHECK(keel::abs(st_uf32.variance - 3.0) < 0.06);
+
+        keel::random::fill_uniform(xo, uf64.as_mut_ref(), -4.0, 2.0);
+        idx = 0;
+        auto st_uf64 = collect_stats(kLarge, [&]() { return uf64[idx++]; });
+        CHECK(st_uf64.min_val >= -4.0 && st_uf64.max_val < 2.0);
+        CHECK(keel::abs(st_uf64.mean - (-1.0)) < 0.04);
+        CHECK(keel::abs(st_uf64.variance - 3.0) < 0.06);
+
+        keel::random::fill_normal(xo, nf32.as_mut_ref(), 4.0f, 1.5f);
+        idx = 0;
+        auto st_nf32 = collect_stats(kLarge, [&]() { return nf32[idx++]; });
+        CHECK(keel::abs(st_nf32.mean - 4.0) < 0.03);
+        CHECK(keel::abs(st_nf32.variance - 2.25) < 0.06);
+
+        keel::random::fill_normal(xo, nf64.as_mut_ref(), -2.5, 3.0);
+        idx = 0;
+        auto st_nf64 = collect_stats(kLarge, [&]() { return nf64[idx++]; });
+        CHECK(keel::abs(st_nf64.mean - (-2.5)) < 0.05);
+        CHECK(keel::abs(st_nf64.variance - 9.0) < 0.20);
+
+        // Default [0, 1) and N(0, 1) overloads
+        keel::random::fill_uniform(xo, uf32.as_mut_ref());
+        idx = 0;
+        auto st_def_u32 = collect_stats(kLarge, [&]() { return uf32[idx++]; });
+        CHECK(st_def_u32.min_val >= 0.0 && st_def_u32.max_val < 1.0);
+        CHECK(keel::abs(st_def_u32.mean - 0.5) < 0.01);
+
+        keel::random::fill_normal(xo, nf64.as_mut_ref());
+        idx = 0;
+        auto st_def_n64 = collect_stats(kLarge, [&]() { return nf64[idx++]; });
+        CHECK(keel::abs(st_def_n64.mean) < 0.02);
+        CHECK(keel::abs(st_def_n64.variance - 1.0) < 0.03);
+    }
+
+    // Generic fallback engines (Pcg32, Mt19937, MinimalUrbg32) + degenerate bounds
+    {
+        keel::random::Pcg32 pcg(777ULL, 99ULL);
+        keel::random::Mt19937 mt(12345u);
+        MinimalUrbg32 min_g{};
+
+        keel::Array<keel::f32> b32(4096);
+        keel::Array<keel::f64> b64(4096);
+
+        keel::random::fill_uniform(pcg, b32.as_mut_ref(), -1.0f, 1.0f);
+        keel::usize idx = 0;
+        auto st_pcg_u = collect_stats(4096, [&]() { return b32[idx++]; });
+        CHECK(st_pcg_u.min_val >= -1.0 && st_pcg_u.max_val < 1.0);
+        CHECK(keel::abs(st_pcg_u.mean) < 0.06);
+
+        keel::random::fill_normal(mt, b64.as_mut_ref(), 2.0, 0.5);
+        idx = 0;
+        auto st_mt_n = collect_stats(4096, [&]() { return b64[idx++]; });
+        CHECK(keel::abs(st_mt_n.mean - 2.0) < 0.05);
+        CHECK(keel::abs(st_mt_n.variance - 0.25) < 0.04);
+
+        keel::random::fill_uniform(min_g, b64.as_mut_ref());
+        keel::random::fill_normal(min_g, b32.as_mut_ref());
+        CHECK(b64[0] >= 0.0 && b64[0] < 1.0);
+        CHECK(keel::is_finite(b32[0]));
+
+        // Degenerate low >= high writes `low`
+        keel::random::Xoshiro256PlusPlus xo_deg(1ULL);
+        keel::random::fill_uniform(xo_deg, b32.as_mut_ref(), 5.0f, 3.0f);
+        CHECK(b32[0] == 5.0f && b32[4095] == 5.0f);
+        keel::random::fill_uniform(pcg, b64.as_mut_ref(), 7.0, 7.0);
+        CHECK(b64[0] == 7.0 && b64[4095] == 7.0);
+    }
+}
+
 void test_uniform_distributions() {
     keel::random::DefaultRng rng(20261120ULL);
     constexpr keel::usize kN = 100000;
@@ -564,6 +718,7 @@ int main(int argc, char** argv) {
     test_prng_determinism();
     test_mt19937_vectors();
     test_minimal_urbg_interop();
+    test_batch_fill_generators();
     test_uniform_distributions();
     test_continuous_distributions();
     test_discrete_and_combinatorial();

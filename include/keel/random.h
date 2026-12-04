@@ -259,6 +259,11 @@ namespace random_detail {
 extern const StaticArray<f64, 257> kZigguratX;
 extern const StaticArray<f64, 257> kZigguratF;
 
+void fill_uniform_xoshiro_f32(Xoshiro256PlusPlus& rng, MutArrayRef<f32> out, f32 low, f32 high) noexcept;
+void fill_uniform_xoshiro_f64(Xoshiro256PlusPlus& rng, MutArrayRef<f64> out, f64 low, f64 high) noexcept;
+void fill_normal_xoshiro_f32(Xoshiro256PlusPlus& rng, MutArrayRef<f32> out, f32 mean, f32 stddev) noexcept;
+void fill_normal_xoshiro_f64(Xoshiro256PlusPlus& rng, MutArrayRef<f64> out, f64 mean, f64 stddev) noexcept;
+
 // Portable 64x64 -> 128-bit unsigned multiplication (zero compiler extensions).
 constexpr void mul_u64_hi_lo(u64 a, u64 b, u64& hi, u64& lo) noexcept {
     const u64 a_lo = a & 0xFFFFFFFFULL;
@@ -956,6 +961,116 @@ template <typename G>
     }
     shuffle(rng, MutArrayRef<usize>(out.data(), k));
     return k;
+}
+
+// ============================================================================
+// 7. High-Throughput Batch Array Generators
+// ============================================================================
+
+/// Fill `out` with uniform floats in `[low, high)`. Writes `low` if `!(low < high)`.
+template <typename G>
+inline void fill_uniform(G& rng, MutArrayRef<f32> out, f32 low = 0.0f, f32 high = 1.0f) noexcept {
+    if (out.empty()) return;
+    if constexpr (IsSame<G, Xoshiro256PlusPlus>) {
+        random_detail::fill_uniform_xoshiro_f32(rng, out, low, high);
+    } else {
+        const usize n = out.size();
+        f32* dst = out.data();
+        if (!(low < high)) {
+            for (usize i = 0; i < n; ++i) {
+                dst[i] = low;
+            }
+            return;
+        }
+        if (low == 0.0f && high == 1.0f) {
+            for (usize i = 0; i < n; ++i) {
+                dst[i] = uniform_f32(rng);
+            }
+            return;
+        }
+        const f32 max_below = keel::nextafter(high, low);
+        const f32 span = high - low;
+        if (keel::is_finite(span)) {
+            for (usize i = 0; i < n; ++i) {
+                const f32 v = low + span * uniform_f32(rng);
+                dst[i] = (v < high) ? v : max_below;
+            }
+        } else {
+            for (usize i = 0; i < n; ++i) {
+                const f32 u = uniform_f32(rng);
+                const f32 v = (1.0f - u) * low + u * high;
+                dst[i] = (v < high) ? v : max_below;
+            }
+        }
+    }
+}
+
+/// Fill `out` with uniform doubles in `[low, high)`. Writes `low` if `!(low < high)`.
+template <typename G>
+inline void fill_uniform(G& rng, MutArrayRef<f64> out, f64 low = 0.0, f64 high = 1.0) noexcept {
+    if (out.empty()) return;
+    if constexpr (IsSame<G, Xoshiro256PlusPlus>) {
+        random_detail::fill_uniform_xoshiro_f64(rng, out, low, high);
+    } else {
+        const usize n = out.size();
+        f64* dst = out.data();
+        if (!(low < high)) {
+            for (usize i = 0; i < n; ++i) {
+                dst[i] = low;
+            }
+            return;
+        }
+        if (low == 0.0 && high == 1.0) {
+            for (usize i = 0; i < n; ++i) {
+                dst[i] = uniform_f64(rng);
+            }
+            return;
+        }
+        const f64 max_below = keel::nextafter(high, low);
+        const f64 span = high - low;
+        if (keel::is_finite(span)) {
+            for (usize i = 0; i < n; ++i) {
+                const f64 v = low + span * uniform_f64(rng);
+                dst[i] = (v < high) ? v : max_below;
+            }
+        } else {
+            for (usize i = 0; i < n; ++i) {
+                const f64 u = uniform_f64(rng);
+                const f64 v = (1.0 - u) * low + u * high;
+                dst[i] = (v < high) ? v : max_below;
+            }
+        }
+    }
+}
+
+/// Fill `out` with normal floats `N(mean, stddev^2)`.
+template <typename G>
+inline void fill_normal(G& rng, MutArrayRef<f32> out, f32 mean = 0.0f, f32 stddev = 1.0f) noexcept {
+    if (out.empty()) return;
+    if constexpr (IsSame<G, Xoshiro256PlusPlus>) {
+        random_detail::fill_normal_xoshiro_f32(rng, out, mean, stddev);
+    } else {
+        const usize n = out.size();
+        f32* dst = out.data();
+        for (usize i = 0; i < n; ++i) {
+            dst[i] = mean + stddev * as<f32>(normal_f64(rng));
+        }
+    }
+}
+
+/// Fill `out` with normal doubles `N(mean, stddev^2)`.
+template <typename G>
+inline void fill_normal(G& rng, MutArrayRef<f64> out, f64 mean = 0.0, f64 stddev = 1.0) noexcept {
+    if (out.empty()) return;
+    if constexpr (IsSame<G, Xoshiro256PlusPlus>) {
+        random_detail::fill_normal_xoshiro_f64(rng, out, mean, stddev);
+    } else {
+        const usize n = out.size();
+        f64* dst = out.data();
+        for (usize i = 0; i < n; ++i) {
+            dst[i] = mean + stddev * normal_f64(rng);
+        }
+    }
 }
 
 } // namespace keel::random
