@@ -2,6 +2,12 @@
 
 Deterministic, cross-platform pseudo-random number generators, probability distributions, and OS cryptographic entropy for the [keel](https://github.com/keelcpp/keel) C++20 ecosystem — zero `<random>` or `<cmath>` in public headers, identical output across GCC, Clang, and MSVC.
 
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 ## Features
 
 - **OS Cryptographic Entropy**: `os_random_bytes`, `os_random_u64`, `os_random_u32` (`BCryptGenRandom` on Windows, `arc4random_buf` on Apple/BSD, `getrandom` with `/dev/urandom` fallback on Linux/POSIX).
