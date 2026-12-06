@@ -564,6 +564,31 @@ void test_discrete_and_combinatorial() {
     for (keel::usize i = 0; i < 10; ++i) {
         CHECK(freq[i] > 19000 && freq[i] < 21000);
     }
+
+    // discrete_sample_n (O(N + K log N) batch CDF) & discrete_sample_without_replacement (wswor).
+    const keel::f64 w_batch[5] = {0.0, 1.0, 2.0, 7.0, 0.0};
+    keel::Array<keel::usize> batch_out(40000);
+    CHECK(keel::random::discrete_sample_n(rng, keel::ArrayRef<keel::f64>(w_batch, 5), batch_out.as_mut_ref()).is_ok());
+    keel::u64 bhist[5] = {};
+    for (keel::usize i = 0; i < batch_out.size(); ++i) {
+        CHECK(batch_out[i] >= 1 && batch_out[i] <= 3);
+        ++bhist[batch_out[i]];
+    }
+    CHECK(bhist[0] == 0 && bhist[4] == 0);
+    CHECK(keel::abs(keel::as<keel::f64>(bhist[1]) / 40000.0 - 0.1) < 0.008);
+    CHECK(keel::abs(keel::as<keel::f64>(bhist[2]) / 40000.0 - 0.2) < 0.008);
+    CHECK(keel::abs(keel::as<keel::f64>(bhist[3]) / 40000.0 - 0.7) < 0.008);
+
+    keel::u64 first_pick[4] = {};
+    for (keel::usize trial = 0; trial < 20000; ++trial) {
+        keel::usize wout[2] = {};
+        const auto res = keel::random::discrete_sample_without_replacement(
+            rng, keel::ArrayRef<keel::f64>(weights, 4), keel::MutArrayRef<keel::usize>(wout, 2));
+        CHECK(res.is_ok() && *res == 2);
+        CHECK(wout[0] < 4 && wout[1] < 4 && wout[0] != wout[1]);
+        ++first_pick[wout[0]];
+    }
+    CHECK(keel::abs(keel::as<keel::f64>(first_pick[3]) / 20000.0 - 0.4) < 0.012);
 }
 
 void test_nan_inf_and_extreme_bounds() {

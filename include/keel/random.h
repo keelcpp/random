@@ -1,5 +1,7 @@
 #pragma once
 
+#include "keel/algo.h"
+#include "keel/arena.h"
 #include "keel/bits.h"
 #include "keel/core.h"
 #include "keel/error.h"
@@ -928,6 +930,135 @@ template <typename G>
         }
     }
     return last_positive;
+}
+
+/// Build a monotonic prefix CDF in `out_cdf` (same length as `weights`), scaled by `1 / max(weights)`
+/// to prevent overflow on extreme weights. Returns the index of the last strictly positive weight.
+template <typename W>
+    requires(IsSame<W, f64> || IsSame<W, f32>)
+[[nodiscard]] inline Result<usize> discrete_build_cdf(ArrayRef<W> weights, MutArrayRef<f64> out_cdf) noexcept {
+    if (weights.empty() || out_cdf.size() != weights.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    f64 max_w = 0.0;
+    usize last_positive = 0;
+    for (usize i = 0; i < weights.size(); ++i) {
+        const f64 w = as<f64>(weights[i]);
+        if (!keel::is_finite(w) || w < 0.0) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (w > 0.0) {
+            if (w > max_w) max_w = w;
+            last_positive = i;
+        }
+    }
+    if (!(max_w > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 inv_max = 1.0 / max_w;
+    f64 accum = 0.0;
+    f64* dst = out_cdf.data();
+    for (usize i = 0; i < weights.size(); ++i) {
+        const f64 w = as<f64>(weights[i]);
+        if (w > 0.0) {
+            accum += w * inv_max;
+        }
+        dst[i] = accum;
+    }
+    return last_positive;
+}
+
+/// Draw `out.size()` categorical 0-based indices in O(K log N) from a precomputed prefix CDF
+/// produced by `discrete_build_cdf`.
+template <typename G>
+inline void discrete_sample_cdf(G& rng, ArrayRef<f64> cdf, usize last_positive, MutArrayRef<usize> out) noexcept {
+    if (out.empty() || cdf.empty() || last_positive >= cdf.size()) return;
+    const f64* cp = cdf.data();
+    const f64 total = cp[last_positive];
+    usize* dst = out.data();
+    for (usize i = 0; i < out.size(); ++i) {
+        const f64 target = uniform_f64(rng) * total;
+        if (target >= total) {
+            dst[i] = last_positive;
+            continue;
+        }
+        usize lo = 0;
+        usize hi = last_positive;
+        while (lo < hi) {
+            const usize mid = lo + (hi - lo) / 2;
+            if (cp[mid] <= target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        dst[i] = lo;
+    }
+}
+
+/// Batch categorical sampling with replacement in O(N + K log N) using thread-local scratch memory.
+template <typename G, typename W>
+    requires(IsSame<W, f64> || IsSame<W, f32>)
+[[nodiscard]] inline Error discrete_sample_n(G& rng, ArrayRef<W> weights, MutArrayRef<usize> out,
+                                             Allocator* conflict_alloc = nullptr) noexcept {
+    if (weights.empty()) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = get_scratch(conflict_alloc);
+    MutArrayRef<f64> cdf = scratch.alloc_slice<f64>(weights.size());
+    if (cdf.size() != weights.size()) return ErrorCode::Overflow;
+    const Result<usize> last_pos = discrete_build_cdf(weights, cdf);
+    if (last_pos.is_err()) return last_pos.error();
+    discrete_sample_cdf(rng, ArrayRef<f64>(cdf.data(), cdf.size()), *last_pos, out);
+    return ErrorCode::Ok;
+}
+
+namespace random_detail {
+struct WeightedSampleKey {
+    f64 key;
+    usize index;
+};
+} // namespace random_detail
+
+/// Weighted sampling without replacement via Efraimidis-Spirakis (2006) exponential race keys in O(N log N).
+/// Writes `take = min(out.size(), positive_weight_count)` distinct 0-based indices into `out` and returns `take`.
+template <typename G, typename W>
+    requires(IsSame<W, f64> || IsSame<W, f32>)
+[[nodiscard]] inline Result<usize> discrete_sample_without_replacement(
+    G& rng, ArrayRef<W> weights, MutArrayRef<usize> out, Allocator* conflict_alloc = nullptr) noexcept {
+    if (weights.empty()) return ErrorCode::InvalidArgument;
+    usize pos_count = 0;
+    for (usize i = 0; i < weights.size(); ++i) {
+        const f64 w = as<f64>(weights[i]);
+        if (!keel::is_finite(w) || w < 0.0) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (w > 0.0) {
+            ++pos_count;
+        }
+    }
+    if (pos_count == 0) return ErrorCode::InvalidArgument;
+    const usize take = (out.size() < pos_count) ? out.size() : pos_count;
+    if (take == 0) return usize{0};
+
+    ArenaTemp scratch = get_scratch(conflict_alloc);
+    MutArrayRef<random_detail::WeightedSampleKey> keyed =
+        scratch.alloc_slice<random_detail::WeightedSampleKey>(pos_count);
+    if (keyed.size() != pos_count) return ErrorCode::Overflow;
+
+    usize cursor = 0;
+    for (usize i = 0; i < weights.size(); ++i) {
+        const f64 w = as<f64>(weights[i]);
+        if (w > 0.0) {
+            const f64 e = keel::max(exponential_f64(rng, 1.0), 1e-300);
+            keyed[cursor++] = {-e / w, i};
+        }
+    }
+    keel::partial_sort(keyed.begin(), keyed.begin() + take, keyed.end(),
+                       [](const random_detail::WeightedSampleKey& a,
+                          const random_detail::WeightedSampleKey& b) noexcept { return a.key > b.key; });
+    for (usize k = 0; k < take; ++k) {
+        out[k] = keyed[k].index;
+    }
+    return take;
 }
 
 /// In-place Fisher-Yates shuffle.
