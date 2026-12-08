@@ -1,4 +1,5 @@
 #include "keel/array.h"
+#include "keel/complex.h"
 #include "keel/format.h"
 #include "keel/fs.h"
 #include "keel/math.h"
@@ -648,6 +649,313 @@ void test_nan_inf_and_extreme_bounds() {
     CHECK(keel::random::discrete_index(rng, keel::ArrayRef<keel::f64>(bad_w3, 2)).is_err());
 }
 
+void test_mt19937_extensions() {
+    // seed_zero_default maps 0 -> 5489 and keeps nonzero seeds unchanged.
+    keel::random::Mt19937 mt_zero;
+    mt_zero.seed_zero_default(0u);
+    keel::random::Mt19937 mt_5489(5489u);
+    CHECK(mt_zero.next_u32() == mt_5489.next_u32());
+    CHECK(mt_zero.next_f64_open() == mt_5489.next_f64_open());
+
+    keel::random::Mt19937 mt_42a;
+    keel::random::Mt19937 mt_42b(42u);
+    mt_42a.seed_zero_default(42u);
+    CHECK(mt_42a.next_u32() == mt_42b.next_u32());
+
+    // next_normal_f64 determinism, statistical moments, and tail coverage (|z| > 3.654).
+    keel::random::Mt19937 mt_na(5489u);
+    keel::random::Mt19937 mt_nb(5489u);
+    for (keel::usize i = 0; i < 64; ++i) {
+        CHECK(mt_na.next_normal_f64() == mt_nb.next_normal_f64());
+    }
+    bool saw_tail = false;
+    auto st_norm = collect_stats(50000, [&]() {
+        const keel::f64 z = mt_na.next_normal_f64();
+        if (keel::abs(z) > 3.6541528853610088) saw_tail = true;
+        return z;
+    });
+    CHECK(saw_tail);
+    CHECK(keel::abs(st_norm.mean) < 0.03);
+    CHECK(keel::abs(st_norm.variance - 1.0) < 0.04);
+
+    // serialize_state / deserialize_state round-trip (both freshly seeded and mid-buffer).
+    keel::random::Mt19937 mt_src(12345u);
+    for (keel::usize i = 0; i < 17; ++i) {
+        (void)mt_src.next_u32();
+    }
+    const keel::String blob = mt_src.serialize_state();
+    CHECK(blob.as_ref().starts_with("mt19937 "));
+    keel::random::Mt19937 mt_dst(999u);
+    CHECK(mt_dst.deserialize_state(blob.as_ref()).is_ok());
+    for (keel::usize i = 0; i < 128; ++i) {
+        CHECK(mt_src.next_u32() == mt_dst.next_u32());
+    }
+    for (keel::usize i = 0; i < 16; ++i) {
+        CHECK(mt_src.next_normal_f64() == mt_dst.next_normal_f64());
+    }
+
+    // Malformed state blobs must fail with InvalidArgument.
+    keel::random::Mt19937 mt_err;
+    CHECK(mt_err.deserialize_state("").code == keel::ErrorCode::InvalidArgument);
+    CHECK(mt_err.deserialize_state("mt19938 1 2 3").code == keel::ErrorCode::InvalidArgument);
+    CHECK(mt_err.deserialize_state("mt19937 1 2 3").code == keel::ErrorCode::InvalidArgument);
+
+    keel::String bad_idx("mt19937");
+    for (keel::usize i = 0; i < keel::random::Mt19937::kStateSize; ++i) {
+        bad_idx.append(" 1");
+    }
+    keel::String neg_idx(bad_idx.as_ref());
+    neg_idx.append(" -1");
+    CHECK(mt_err.deserialize_state(neg_idx.as_ref()).code == keel::ErrorCode::InvalidArgument);
+
+    keel::String big_idx(bad_idx.as_ref());
+    big_idx.append(" 625");
+    CHECK(mt_err.deserialize_state(big_idx.as_ref()).code == keel::ErrorCode::InvalidArgument);
+
+    keel::String extra_tok(bad_idx.as_ref());
+    extra_tok.append(" 0 extra");
+    CHECK(mt_err.deserialize_state(extra_tok.as_ref()).code == keel::ErrorCode::InvalidArgument);
+
+    // All-zero state (high bit of word 0 clear, all remaining words 0) must fail.
+    keel::String zero_blob("mt19937 2147483647"); // 0x7FFFFFFF -> MSB is 0
+    for (keel::usize i = 1; i < keel::random::Mt19937::kStateSize; ++i) {
+        zero_blob.append(" 0");
+    }
+    zero_blob.append(" 0");
+    CHECK(mt_err.deserialize_state(zero_blob.as_ref()).is_err());
+}
+
+void test_session_rng() {
+    // Default constructor matches seed(0ULL) -> MT19937(5489).
+    SessionRng s0;
+    SessionRng s1;
+    s1.seed(0ULL);
+    CHECK(s0.min() == 0u && s0.max() == 0xFFFFFFFFu);
+    const keel::f64 u0 = s0.next_uniform();
+    CHECK(keel::abs(u0 - 0.8147236863931789) < 1e-15);
+    CHECK(u0 == s1.next_res53());
+    CHECK(s0.next_f64() == s1.next_uniform());
+    CHECK(s0.next_normal() == s1.next_normal());
+    CHECK(s0() == s1());
+
+    // Generic keel::random::uniform_f64(SessionRng&) forwards through next_f64().
+    SessionRng s_gen;
+    s_gen.seed(77ULL);
+    SessionRng s_ref;
+    s_ref.seed(77ULL);
+    CHECK(keel::random::uniform_f64(s_gen) == s_ref.next_uniform());
+
+    // shuffle() exits legacy mode and produces valid uniforms.
+    s_gen.set_legacy_v4(42ULL);
+    CHECK(s_gen.legacy_v4());
+    s_gen.shuffle();
+    CHECK(!s_gen.legacy_v4());
+    const keel::f64 ush = s_gen.next_uniform();
+    CHECK(ush > 0.0 && ush < 1.0);
+
+    // serialize_state / deserialize_state exits legacy mode on Ok.
+    s_ref.seed(31415ULL);
+    (void)s_ref.next_uniform();
+    const keel::String snap = s_ref.serialize_state();
+    s_gen.set_legacy_v4(99ULL);
+    CHECK(s_gen.legacy_v4());
+    CHECK(s_gen.deserialize_state(snap.as_ref()).is_ok());
+    CHECK(!s_gen.legacy_v4());
+    CHECK(s_gen.next_uniform() == s_ref.next_uniform());
+    CHECK(s_gen.next_normal() == s_ref.next_normal());
+
+    // Legacy v4 rand & randn.
+    SessionRng v4;
+    v4.set_legacy_v4_rand(0ULL);
+    CHECK(v4.legacy_rand_seed() == 0ULL);
+    CHECK(v4.legacy_v4());
+    const keel::u64 expected_v4_state1 = 16807ULL * 1144108930ULL % 2147483647ULL;
+    CHECK(v4.next_uniform() == keel::as<keel::f64>(expected_v4_state1) / 2147483647.0);
+
+    v4.set_legacy_v4(5ULL);
+    CHECK(v4.legacy_rand_seed() == 5ULL);
+    CHECK(v4.legacy_randn_seed() == 5ULL);
+    const keel::f64 v4n = v4.next_normal();
+    CHECK(keel::is_finite(v4n));
+    CHECK(keel::random::uniform_f64(v4) > 0.0);
+
+    // Legacy twister rand state clamping on idx < 0.
+    keel::u32 raw_mt[Mt19937::kStateSize] = {};
+    CHECK(s_ref.mt().get_state(keel::MutArrayRef<keel::u32>(raw_mt, Mt19937::kStateSize)).is_ok());
+    SessionRng tw;
+    tw.set_legacy_twister_rand(42ULL);
+    tw.set_legacy_twister_rand_state(keel::ArrayRef<keel::u32>(raw_mt, Mt19937::kStateSize), -1);
+    keel::u32 check_mt[Mt19937::kStateSize] = {};
+    const auto idx_res = tw.mt().get_state(keel::MutArrayRef<keel::u32>(check_mt, Mt19937::kStateSize));
+    CHECK(idx_res.is_ok() && *idx_res == Mt19937::kStateSize);
+
+    // Legacy v5 rand (SWB + XORshift) & state save/restore.
+    SessionRng v5;
+    v5.set_legacy_v5_rand(123ULL);
+    CHECK(!v5.legacy_v4());
+    CHECK(v5.v5_swb_z().size() == 32);
+    CHECK(v5.v5_swb_j() == 123u);
+    for (keel::usize i = 0; i < 100; ++i) {
+        const keel::f64 u = v5.next_uniform();
+        CHECK(u >= 0.0 && u < 1.0);
+    }
+    SessionRng v5_copy;
+    v5_copy.set_legacy_v5_rand_state(v5.v5_swb_z(), v5.v5_swb_idx(), v5.v5_swb_borrow(), v5.v5_swb_j());
+    for (keel::usize i = 0; i < 32; ++i) {
+        CHECK(v5.next_uniform() == v5_copy.next_uniform());
+    }
+
+    // Legacy v5 randn (Shr3Cong 64-layer Ziggurat) & state save/restore.
+    v5.set_legacy_v5_randn(0ULL);
+    CHECK(v5.v5_randn_icng() == 362436069u);
+    CHECK(v5.v5_randn_jsr() == 521288629u);
+    auto st_v5n = collect_stats(20000, [&]() { return v5.next_normal(); });
+    CHECK(keel::abs(st_v5n.mean) < 0.04);
+    CHECK(keel::abs(st_v5n.variance - 1.0) < 0.06);
+
+    SessionRng v5n_a;
+    SessionRng v5n_b;
+    v5n_a.set_legacy_v5_randn_state(v5.v5_randn_icng(), v5.v5_randn_jsr());
+    v5n_b.set_legacy_v5_randn_state(v5.v5_randn_icng(), v5.v5_randn_jsr());
+    for (keel::usize i = 0; i < 32; ++i) {
+        CHECK(v5n_a.next_normal() == v5n_b.next_normal());
+    }
+}
+
+void test_session_batch_and_permutations() {
+    // fill_session_uniform & fill_session_normal.
+    SessionRng a;
+    SessionRng b;
+    a.seed(2026ULL);
+    b.seed(2026ULL);
+    keel::Array<keel::f64> bu(16);
+    keel::Array<keel::f64> bn(16);
+    fill_session_uniform(a, bu.as_mut_ref());
+    for (keel::usize i = 0; i < 16; ++i) {
+        CHECK(bu[i] == b.next_uniform());
+    }
+    fill_session_normal(a, bn.as_mut_ref(), 2.5);
+    for (keel::usize i = 0; i < 16; ++i) {
+        CHECK(bn[i] == 2.5 * b.next_normal());
+    }
+
+    // fill_complex_normal.
+    a.seed(777ULL);
+    b.seed(777ULL);
+    keel::Array<keel::c64> bc(8);
+    fill_complex_normal(a, bc.as_mut_ref(), 0.5);
+    for (keel::usize i = 0; i < 8; ++i) {
+        const keel::f64 re = 0.5 * b.next_normal();
+        const keel::f64 im = 0.5 * b.next_normal();
+        CHECK(bc[i].re == re && bc[i].im == im);
+    }
+
+    // fill_rayleigh_cn01: all real parts drawn first, then all imaginary parts, scaled by sqrt(0.5).
+    a.seed(888ULL);
+    b.seed(888ULL);
+    keel::Array<keel::c64> br(8);
+    fill_rayleigh_cn01(a, br.as_mut_ref());
+    const keel::f64 scale = keel::sqrt(0.5);
+    for (keel::usize i = 0; i < 8; ++i) {
+        CHECK(br[i].re == scale * b.next_normal());
+    }
+    for (keel::usize i = 0; i < 8; ++i) {
+        CHECK(br[i].im == scale * b.next_normal());
+    }
+    keel::Array<keel::c64> br_empty;
+    fill_rayleigh_cn01(a, br_empty.as_mut_ref());
+
+    // fill_res53 & fill_res53_seeded.
+    keel::Array<keel::f64> r0(12);
+    keel::Array<keel::f64> r1(12);
+    keel::Array<keel::f64> r2(12);
+    SessionRng sr;
+    fill_res53(sr, r0.as_mut_ref());
+    fill_res53_seeded(0u, r1.as_mut_ref());
+    fill_res53_seeded(5489u, r2.as_mut_ref());
+    for (keel::usize i = 0; i < 12; ++i) {
+        CHECK(r0[i] == r1[i] && r1[i] == r2[i]);
+    }
+
+    // fill_uniform_int_f64.
+    keel::Array<keel::f64> ri(32);
+    CHECK(fill_uniform_int_f64(a, 10, 5, ri.as_mut_ref()).code == keel::ErrorCode::InvalidArgument);
+    CHECK(fill_uniform_int_f64(a, 7, 7, ri.as_mut_ref()).is_ok());
+    for (keel::usize i = 0; i < 32; ++i) {
+        CHECK(ri[i] == 7.0);
+    }
+    CHECK(fill_uniform_int_f64(a, -3, 4, ri.as_mut_ref()).is_ok());
+    for (keel::usize i = 0; i < 32; ++i) {
+        CHECK(ri[i] >= -3.0 && ri[i] <= 4.0 && keel::floor(ri[i]) == ri[i]);
+    }
+    CHECK(fill_uniform_int_f64(a, keel::Limits<keel::i64>::kMin, keel::Limits<keel::i64>::kMax, ri.as_mut_ref()).is_ok());
+    for (keel::usize i = 0; i < 32; ++i) {
+        CHECK(keel::is_finite(ri[i]));
+    }
+
+    // randperm_sort_1based.
+    a.seed(4242ULL);
+    b.seed(4242ULL);
+    keel::Array<keel::f64> perm1(15);
+    randperm_sort_1based(a, perm1.as_mut_ref());
+    keel::u32 seen_mask = 0u;
+    for (keel::usize i = 0; i < 15; ++i) {
+        const keel::usize val = keel::as<keel::usize>(perm1[i]);
+        CHECK(val >= 1 && val <= 15);
+        seen_mask |= (1u << (val - 1));
+    }
+    CHECK(seen_mask == ((1u << 15) - 1u));
+    keel::Array<keel::f64> perm1_empty;
+    randperm_sort_1based(a, perm1_empty.as_mut_ref());
+
+    // randperm_k_1based: errors + all 3 branches.
+    keel::Array<keel::f64> pk(12);
+    CHECK(randperm_k_1based(a, 5, 6, pk.as_mut_ref()).code == keel::ErrorCode::InvalidArgument);
+    keel::Array<keel::f64> pk_small(3);
+    CHECK(randperm_k_1based(a, 10, 4, pk_small.as_mut_ref()).code == keel::ErrorCode::InvalidArgument);
+    CHECK(randperm_k_1based(a, 10, 0, pk_small.as_mut_ref()).is_ok());
+
+    auto check_distinct_range = [](const keel::Array<keel::f64>& arr, keel::usize k, keel::usize n) {
+        for (keel::usize i = 0; i < k; ++i) {
+            CHECK(arr[i] >= 1.0 && arr[i] <= keel::as<keel::f64>(n));
+            CHECK(keel::floor(arr[i]) == arr[i]);
+            for (keel::usize j = i + 1; j < k; ++j) {
+                CHECK(arr[i] != arr[j]);
+            }
+        }
+    };
+
+    // Branch 1: k == n
+    a.seed(111ULL);
+    b.seed(111ULL);
+    keel::Array<keel::f64> pk_eq_a(10);
+    keel::Array<keel::f64> pk_eq_b(10);
+    CHECK(randperm_k_1based(a, 10, 10, pk_eq_a.as_mut_ref()).is_ok());
+    CHECK(randperm_k_1based(b, 10, 10, pk_eq_b.as_mut_ref()).is_ok());
+    check_distinct_range(pk_eq_a, 10, 10);
+    for (keel::usize i = 0; i < 10; ++i) CHECK(pk_eq_a[i] == pk_eq_b[i]);
+
+    // Branch 2: 4 * k < n (HashMap sparse)
+    a.seed(222ULL);
+    b.seed(222ULL);
+    keel::Array<keel::f64> pk_sparse_a(8);
+    keel::Array<keel::f64> pk_sparse_b(8);
+    CHECK(randperm_k_1based(a, 1000, 8, pk_sparse_a.as_mut_ref()).is_ok());
+    CHECK(randperm_k_1based(b, 1000, 8, pk_sparse_b.as_mut_ref()).is_ok());
+    check_distinct_range(pk_sparse_a, 8, 1000);
+    for (keel::usize i = 0; i < 8; ++i) CHECK(pk_sparse_a[i] == pk_sparse_b[i]);
+
+    // Branch 3: 4 * k >= n && k < n (Knuth S)
+    a.seed(333ULL);
+    b.seed(333ULL);
+    keel::Array<keel::f64> pk_dense_a(6);
+    keel::Array<keel::f64> pk_dense_b(6);
+    CHECK(randperm_k_1based(a, 10, 6, pk_dense_a.as_mut_ref()).is_ok());
+    CHECK(randperm_k_1based(b, 10, 6, pk_dense_b.as_mut_ref()).is_ok());
+    check_distinct_range(pk_dense_a, 6, 10);
+    for (keel::usize i = 0; i < 6; ++i) CHECK(pk_dense_a[i] == pk_dense_b[i]);
+}
+
 keel::i32 cli_dump_reference(keel::StringRef out_dir) {
     // 1. PRNG reference streams (binary u64/u32)
     {
@@ -748,6 +1056,9 @@ int main(int argc, char** argv) {
     test_continuous_distributions();
     test_discrete_and_combinatorial();
     test_nan_inf_and_extreme_bounds();
+    test_mt19937_extensions();
+    test_session_rng();
+    test_session_batch_and_permutations();
 
     if (g_failures == 0) {
         keel::println("All keel::random tests passed.");

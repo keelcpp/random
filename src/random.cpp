@@ -1,5 +1,12 @@
 #include "keel/random.h"
 
+#include "keel/algo.h"
+#include "keel/arena.h"
+#include "keel/array.h"
+#include "keel/format.h"
+#include "keel/hash_map.h"
+#include "keel/time.h"
+
 namespace keel::random {
 
 // ============================================================================
@@ -143,6 +150,94 @@ Error Mt19937::set_state(ArrayRef<u32> in_state, usize in_index) noexcept {
     }
     m_mti = in_index;
     return Error::ok();
+}
+
+String Mt19937::serialize_state(Allocator* alloc) const {
+    String out(alloc);
+    out.reserve(kMtN * 11 + 24);
+    out.append("mt19937");
+    for (usize i = 0; i < kMtN; ++i) {
+        keel::format_into(out, " {}", m_mt[i]);
+    }
+    keel::format_into(out, " {}", m_mti);
+    return out;
+}
+
+Error Mt19937::deserialize_state(StringRef blob) noexcept {
+    const char* p = blob.data();
+    const char* end = p + blob.size();
+    auto is_space = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    };
+    auto next_token = [&]() noexcept -> StringRef {
+        while (p < end && is_space(*p)) ++p;
+        const char* start = p;
+        while (p < end && !is_space(*p)) ++p;
+        return StringRef(start, as<usize>(p - start));
+    };
+    auto parse_u32 = [](StringRef tok, u32& out) noexcept -> bool {
+        if (tok.empty()) return false;
+        usize pos = 0;
+        if (tok[0] == '+') {
+            pos = 1;
+            if (pos == tok.size()) return false;
+        }
+        u64 acc = 0;
+        for (; pos < tok.size(); ++pos) {
+            const char c = tok[pos];
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10ULL + as<u64>(c - '0');
+            if (acc > 0xFFFFFFFFULL) return false;
+        }
+        out = as<u32>(acc);
+        return true;
+    };
+    auto parse_i32 = [](StringRef tok, i32& out) noexcept -> bool {
+        if (tok.empty()) return false;
+        usize pos = 0;
+        bool neg = false;
+        if (tok[0] == '-' || tok[0] == '+') {
+            neg = (tok[0] == '-');
+            pos = 1;
+            if (pos == tok.size()) return false;
+        }
+        u64 acc = 0;
+        for (; pos < tok.size(); ++pos) {
+            const char c = tok[pos];
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10ULL + as<u64>(c - '0');
+            if (acc > 0x7FFFFFFFULL) return false;
+        }
+        out = neg ? -as<i32>(acc) : as<i32>(acc);
+        return true;
+    };
+
+    if (next_token() != "mt19937") {
+        return ErrorCode::InvalidArgument;
+    }
+    StaticArray<u32, kStateSize> state{};
+    for (usize i = 0; i < kMtN; ++i) {
+        if (!parse_u32(next_token(), state[i])) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    i32 idx = 0;
+    if (!parse_i32(next_token(), idx) || idx < 0 || idx > as<i32>(kStateSize)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!next_token().empty()) {
+        return ErrorCode::InvalidArgument;
+    }
+    bool any_non_zero = ((state[0] & kMtUpperMask) != 0u);
+    for (usize i = 1; i < kMtN && !any_non_zero; ++i) {
+        if (state[i] != 0u) {
+            any_non_zero = true;
+        }
+    }
+    if (!any_non_zero) {
+        return ErrorCode::InvalidArgument;
+    }
+    return set_state(state.as_ref(), as<usize>(idx));
 }
 
 // ============================================================================
@@ -638,5 +733,429 @@ void fill_normal_xoshiro_f64(Xoshiro256PlusPlus& rng, MutArrayRef<f64> out, f64 
 }
 
 } // namespace random_detail
+
+f64 Mt19937::next_normal_f64() noexcept {
+    for (;;) {
+        const u32 w0 = next_u32();
+        const u32 w1 = next_u32();
+        const usize k = as<usize>((w1 >> 24) & 0xFFu);
+        const i64 u53 =
+            as<i64>((as<u64>(w0 >> 3) << 24) | as<u64>(w1 & 0x00FFFFFFu)) - (i64{1} << 52);
+        const f64 u = as<f64>(u53) * (1.0 / 4503599627370496.0);
+        const f64 z = u * random_detail::kZigguratX[k + 1];
+        if (keel::abs(z) < random_detail::kZigguratX[k]) {
+            return z;
+        }
+
+        if (k == 255u) {
+            constexpr f64 kR = 0x1.d3bb48209ad36p+1; // kZigguratX[255]
+            constexpr f64 kInvR = 1.0 / kR;
+            for (;;) {
+                const f64 tx = -keel::log(next_f64_open()) * kInvR;
+                const f64 ty = -keel::log(next_f64_open());
+                if (ty + ty >= tx * tx) {
+                    return (u53 >= 0) ? (kR + tx) : -(kR + tx);
+                }
+            }
+        } else {
+            if ((random_detail::kZigguratF[k] - random_detail::kZigguratF[k + 1]) * next_f64_open() <
+                keel::exp(-0.5 * z * z) - random_detail::kZigguratF[k + 1]) {
+                return z;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. SessionRng & Legacy Stream Compatibility
+// ============================================================================
+
+f64 SessionRng::next_uniform() noexcept {
+    if (m_legacy_mode) {
+        if (m_legacy_v4_rand) return v4_uniform();
+        if (m_legacy_v5_rand) return v5_uniform();
+    }
+    return m_mt.next_f64_open();
+}
+
+f64 SessionRng::next_normal() noexcept {
+    if (m_legacy_mode) {
+        return m_legacy_v4_randn ? v4_normal() : v5_normal();
+    }
+    return m_mt.next_normal_f64();
+}
+
+void SessionRng::seed(u64 s) noexcept {
+    m_legacy_mode = false;
+    m_legacy_v4_rand = false;
+    m_legacy_v5_rand = false;
+    m_legacy_v4_randn = false;
+    m_mt.seed_zero_default(as<u32>(s));
+}
+
+void SessionRng::shuffle() noexcept {
+    m_legacy_mode = false;
+    m_legacy_v4_rand = false;
+    m_legacy_v5_rand = false;
+    m_legacy_v4_randn = false;
+    const Result<u32> r = os_random_u32();
+    m_mt.seed_zero_default(r.is_ok() ? r.value() : as<u32>(keel::monotonic_ns()));
+}
+
+String SessionRng::serialize_state(Allocator* alloc) const {
+    return m_mt.serialize_state(alloc);
+}
+
+Error SessionRng::deserialize_state(StringRef blob) noexcept {
+    const Error err = m_mt.deserialize_state(blob);
+    if (err.is_ok()) {
+        m_legacy_mode = false;
+        m_legacy_v4_rand = false;
+        m_legacy_v5_rand = false;
+        m_legacy_v4_randn = false;
+    }
+    return err;
+}
+
+void SessionRng::enter_legacy_mode() noexcept {
+    if (!m_legacy_mode) {
+        m_legacy_mode = true;
+        m_legacy_v4_rand = false;
+        m_legacy_v5_rand = false;
+        m_mt.seed_zero_default(0u);
+        set_legacy_v5_randn(0ULL);
+    }
+}
+
+void SessionRng::set_legacy_v4_rand(u64 s) noexcept {
+    enter_legacy_mode();
+    m_legacy_mode = true;
+    m_legacy_v4_rand = true;
+    m_legacy_v5_rand = false;
+    m_v4_rand_seed = s;
+    m_v4_rand_state = (s != 0ULL) ? (s * 65536ULL) : 1144108930ULL;
+}
+
+void SessionRng::set_legacy_v4_randn(u64 s) noexcept {
+    enter_legacy_mode();
+    m_legacy_mode = true;
+    m_legacy_v4_randn = true;
+    m_v4_randn_seed = s;
+    m_v4_randn_state = (s != 0ULL) ? (s * 65536ULL) : 1144108930ULL;
+}
+
+void SessionRng::set_legacy_v4(u64 s) noexcept {
+    set_legacy_v4_rand(s);
+    set_legacy_v4_randn(s);
+}
+
+void SessionRng::set_legacy_twister_rand(u64 s) noexcept {
+    enter_legacy_mode();
+    m_legacy_mode = true;
+    m_legacy_v4_rand = false;
+    m_legacy_v5_rand = false;
+    m_mt.seed_zero_default(as<u32>(s));
+}
+
+void SessionRng::set_legacy_twister_rand_state(ArrayRef<u32> state, i32 idx) noexcept {
+    enter_legacy_mode();
+    m_legacy_mode = true;
+    m_legacy_v4_rand = false;
+    m_legacy_v5_rand = false;
+    const usize clamped_idx = (idx < 0) ? Mt19937::kStateSize : as<usize>(idx);
+    (void)m_mt.set_state(state, clamped_idx);
+}
+
+void SessionRng::set_legacy_v5_rand(u64 s) noexcept {
+    enter_legacy_mode();
+    m_legacy_v4_rand = false;
+    m_legacy_v5_rand = true;
+    u32 j = as<u32>(s);
+    if (j == 0u) j = 0x80000000u;
+    m_v5_swb_j = j;
+    for (usize i = 0; i < 32; ++i) {
+        f64 sum = 0.0;
+        f64 t = 0.5;
+        for (i32 b = 0; b < 53; ++b) {
+            j ^= (j << 13);
+            j ^= (j >> 17);
+            j ^= (j << 5);
+            if (((j >> 19) & 1u) != 0u) {
+                sum += t;
+            }
+            t *= 0.5;
+        }
+        m_v5_swb_z[i] = sum;
+    }
+    m_v5_swb_idx = 0;
+    m_v5_swb_borrow = 0.0;
+}
+
+void SessionRng::set_legacy_v5_rand_state(ArrayRef<f64> z32, usize idx, f64 borrow, u32 j) noexcept {
+    enter_legacy_mode();
+    m_legacy_v4_rand = false;
+    m_legacy_v5_rand = true;
+    const usize copy_n = (z32.size() < 32) ? z32.size() : 32;
+    for (usize i = 0; i < copy_n; ++i) {
+        m_v5_swb_z[i] = z32[i];
+    }
+    for (usize i = copy_n; i < 32; ++i) {
+        m_v5_swb_z[i] = 0.0;
+    }
+    m_v5_swb_idx = idx & 31u;
+    m_v5_swb_borrow = borrow;
+    m_v5_swb_j = (j == 0u) ? 0x80000000u : j;
+}
+
+void SessionRng::set_legacy_v5_randn(u64 s) noexcept {
+    enter_legacy_mode();
+    m_legacy_v4_randn = false;
+    m_v5_icng = 362436069u;
+    const u32 s32 = as<u32>(s);
+    m_v5_jsr = (s32 == 0u) ? 521288629u : s32;
+}
+
+void SessionRng::set_legacy_v5_randn_state(u32 icng, u32 jsr) noexcept {
+    enter_legacy_mode();
+    m_legacy_v4_randn = false;
+    m_v5_icng = icng;
+    m_v5_jsr = (jsr == 0u) ? 521288629u : jsr;
+}
+
+f64 SessionRng::v4_uniform() noexcept {
+    m_v4_rand_state = 16807ULL * m_v4_rand_state % 2147483647ULL;
+    return as<f64>(m_v4_rand_state) / 2147483647.0;
+}
+
+f64 SessionRng::v5_uniform() noexcept {
+    const usize i = m_v5_swb_idx;
+    f64 x = m_v5_swb_z[(i + 20) & 31] - m_v5_swb_z[(i + 5) & 31] - m_v5_swb_borrow;
+    if (x < 0.0) {
+        x += 1.0;
+        m_v5_swb_borrow = 1.1102230246251565e-16; // 2^-53
+    } else {
+        m_v5_swb_borrow = 0.0;
+    }
+    m_v5_swb_z[i] = x;
+    m_v5_swb_idx = (i + 1) & 31;
+    const u32 j_prev = m_v5_swb_j;
+    u32 j = j_prev;
+    j ^= (j << 13);
+    j ^= (j >> 17);
+    j ^= (j << 5);
+    m_v5_swb_j = j;
+    u64 xb = keel::bit_cast<u64>(x);
+    const u64 mask = (as<u64>(j & 0xFFFFFu) << 32) | as<u64>(j_prev);
+    xb ^= mask;
+    return keel::bit_cast<f64>(xb);
+}
+
+f64 SessionRng::v4_randn_uniform() noexcept {
+    m_v4_randn_state = 16807ULL * m_v4_randn_state % 2147483647ULL;
+    return as<f64>(m_v4_randn_state) / 2147483647.0;
+}
+
+f64 SessionRng::v4_normal() noexcept {
+    for (;;) {
+        const f64 v1 = 2.0 * v4_randn_uniform() - 1.0;
+        const f64 v2 = 2.0 * v4_randn_uniform() - 1.0;
+        const f64 s = v1 * v1 + v2 * v2;
+        if (s > 0.0 && s < 1.0) {
+            return v1 * keel::sqrt(-2.0 * keel::log(s) / s);
+        }
+    }
+}
+
+u32 SessionRng::shr3_step() noexcept {
+    m_v5_icng = 69069u * m_v5_icng + 1234567u;
+    m_v5_jsr ^= (m_v5_jsr << 13);
+    m_v5_jsr ^= (m_v5_jsr >> 17);
+    m_v5_jsr ^= (m_v5_jsr << 5);
+    return m_v5_icng + m_v5_jsr;
+}
+
+f64 SessionRng::v5_normal() noexcept {
+    static constexpr f64 kVt[65] = {
+        0.3409450, 0.4573146, 0.5397793, 0.6062427, 0.6631691, 0.7136975, 0.7596125, 0.8020356,
+        0.8417227, 0.8792102, 0.9148948, 0.9490791, 0.9820005, 1.0138492, 1.0447810, 1.0749254,
+        1.1043917, 1.1332738, 1.1616530, 1.1896010, 1.2171815, 1.2444516, 1.2714635, 1.2982650,
+        1.3249008, 1.3514125, 1.3778399, 1.4042211, 1.4305929, 1.4569915, 1.4834527, 1.5100122,
+        1.5367061, 1.5635712, 1.5906454, 1.6179680, 1.6455802, 1.6735255, 1.7018503, 1.7306045,
+        1.7598422, 1.7896223, 1.8200099, 1.8510770, 1.8829044, 1.9155831, 1.9492166, 1.9839239,
+        2.0198431, 2.0571356, 2.0959930, 2.1366450, 2.1793713, 2.2245175, 2.2725186, 2.3239338,
+        2.3795008, 2.4402218, 2.5075117, 2.5834658, 2.6713916, 2.7769942, 2.7769942, 2.7769942,
+        2.7769942
+    };
+    const u32 w = shr3_step();
+    const i32 hz = as<i32>(w);
+    const u32 iz = w & 63u;
+    const f64 x = as<f64>(hz) * kVt[iz + 1] * 4.6566128730773926e-10;
+    if (keel::abs(x) < kVt[iz]) {
+        return x;
+    }
+
+    const f64 y = 0.4878992 * (kVt[iz + 1] - keel::abs(x)) / (kVt[iz + 1] - kVt[iz]);
+    const f64 u1 = 0.5 + as<f64>(as<i32>(shr3_step())) * 2.3283064365386963e-10;
+    const f64 f0 = keel::exp(-0.5 * kVt[iz] * kVt[iz]);
+    const f64 f1 = keel::exp(-0.5 * kVt[iz + 1] * kVt[iz + 1]);
+    if (u1 < (keel::exp(-0.5 * x * x) - f1) / (f0 - f1)) {
+        return x;
+    }
+
+    const f64 fv0 = keel::exp(-0.5 * kVt[0] * kVt[0]);
+    if ((1.0 - u1) < 12.37598359 * (keel::exp(-0.5 * y * y) - fv0)) {
+        return (x < 0.0) ? -y : y;
+    }
+
+    for (;;) {
+        const f64 u2 = 0.5 + as<f64>(as<i32>(shr3_step())) * 2.3283064365386963e-10;
+        const f64 u3 = 0.5 + as<f64>(as<i32>(shr3_step())) * 2.3283064365386963e-10;
+        const f64 tx = -keel::log(u2) / 2.776994;
+        if (-2.0 * keel::log(u3) > tx * tx) {
+            const f64 res = 2.776994 + tx;
+            return (x < 0.0) ? -res : res;
+        }
+    }
+}
+
+void fill_session_uniform(SessionRng& rng, MutArrayRef<f64> dst) noexcept {
+    for (usize i = 0; i < dst.size(); ++i) {
+        dst[i] = rng.next_uniform();
+    }
+}
+
+void fill_session_normal(SessionRng& rng, MutArrayRef<f64> dst, f64 sigma) noexcept {
+    for (usize i = 0; i < dst.size(); ++i) {
+        dst[i] = sigma * rng.next_normal();
+    }
+}
+
+void fill_complex_normal(SessionRng& rng, MutArrayRef<c64> dst, f64 sigma) noexcept {
+    for (usize i = 0; i < dst.size(); ++i) {
+        const f64 re = sigma * rng.next_normal();
+        const f64 im = sigma * rng.next_normal();
+        dst[i] = c64(re, im);
+    }
+}
+
+void fill_rayleigh_cn01(SessionRng& rng, MutArrayRef<c64> dst, Allocator* scratch_alloc) noexcept {
+    if (dst.empty()) return;
+    const f64 s = keel::sqrt(0.5);
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    Array<f64> re(dst.size(), 0.0, scratch.allocator());
+    for (usize i = 0; i < dst.size(); ++i) {
+        re[i] = s * rng.next_normal();
+    }
+    for (usize i = 0; i < dst.size(); ++i) {
+        dst[i] = c64(re[i], s * rng.next_normal());
+    }
+}
+
+void fill_res53(SessionRng& rng, MutArrayRef<f64> dst) noexcept {
+    for (usize i = 0; i < dst.size(); ++i) {
+        dst[i] = rng.next_res53();
+    }
+}
+
+void fill_res53_seeded(u32 seed, MutArrayRef<f64> dst) noexcept {
+    Mt19937 local;
+    local.seed_zero_default(seed);
+    for (usize i = 0; i < dst.size(); ++i) {
+        dst[i] = local.next_f64_open();
+    }
+}
+
+Error fill_uniform_int_f64(SessionRng& rng, i64 lo, i64 hi, MutArrayRef<f64> dst) noexcept {
+    if (lo > hi) {
+        return ErrorCode::InvalidArgument;
+    }
+    const u64 u_span = as<u64>(hi) - as<u64>(lo) + 1ULL;
+    const f64 span = (u_span == 0ULL) ? 18446744073709551616.0 : as<f64>(u_span);
+    for (usize i = 0; i < dst.size(); ++i) {
+        const f64 u = rng.next_uniform();
+        dst[i] = as<f64>(lo) + keel::floor(u * span);
+    }
+    return ErrorCode::Ok;
+}
+
+void randperm_sort_1based(SessionRng& rng, MutArrayRef<f64> dst, Allocator* scratch_alloc) {
+    const usize n = dst.size();
+    if (n == 0) return;
+
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    Array<f64> u(n, scratch.allocator());
+    Array<usize> idx(n, scratch.allocator());
+    for (usize i = 0; i < n; ++i) {
+        u[i] = rng.next_uniform();
+        idx[i] = i;
+    }
+    keel::stable_sort(idx.begin(), idx.end(), [&](usize a, usize b) noexcept {
+        return u[a] < u[b];
+    });
+    for (usize i = 0; i < n; ++i) {
+        dst[i] = as<f64>(idx[i] + 1);
+    }
+}
+
+Error randperm_k_1based(SessionRng& rng, usize n, usize k, MutArrayRef<f64> dst, Allocator* scratch_alloc) {
+    if (k > n || dst.size() < k) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (k == 0) {
+        return ErrorCode::Ok;
+    }
+
+    if (k == n) {
+        dst[0] = 1.0;
+        for (usize i = 1; i < n; ++i) {
+            const usize j = as<usize>(keel::floor(rng.next_uniform() * as<f64>(i + 1)));
+            if (j != i) {
+                dst[i] = dst[j];
+            }
+            dst[j] = as<f64>(i + 1);
+        }
+        return ErrorCode::Ok;
+    }
+
+    if (k <= (n - 1) / 4) {
+        ArenaTemp scratch = get_scratch(scratch_alloc);
+        HashMap<usize, usize> h(scratch.allocator());
+        h.reserve(k * 2);
+        for (usize i = 0; i < k; ++i) {
+            const usize m = n - i;
+            const usize j = 1 + as<usize>(keel::floor(rng.next_uniform() * as<f64>(m)));
+            const usize* pj = h.get(j);
+            const usize val_j = pj ? *pj : j;
+            const usize* pm = h.get(m);
+            const usize val_m = pm ? *pm : m;
+            dst[i] = as<f64>(val_j);
+            h.put(j, val_m);
+        }
+        return ErrorCode::Ok;
+    }
+
+    usize t = 0;
+    f64 nrem = as<f64>(n);
+    f64 krem = as<f64>(k);
+    for (usize i = 0; i < k; ++i) {
+        const f64 v = 1.0 - rng.next_uniform();
+        usize s = 0;
+        f64 quot = (nrem - krem) / nrem;
+        while (quot > v) {
+            ++s;
+            nrem -= 1.0;
+            quot *= (nrem - krem) / nrem;
+        }
+        t += s + 1;
+        nrem -= 1.0;
+        krem -= 1.0;
+        const usize j = as<usize>(keel::floor(rng.next_uniform() * as<f64>(i + 1)));
+        if (j != i) {
+            dst[i] = dst[j];
+        }
+        dst[j] = as<f64>(t);
+    }
+    return ErrorCode::Ok;
+}
 
 } // namespace keel::random

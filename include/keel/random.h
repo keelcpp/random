@@ -3,6 +3,7 @@
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/bits.h"
+#include "keel/complex.h"
 #include "keel/core.h"
 #include "keel/error.h"
 #include "keel/math.h"
@@ -10,6 +11,7 @@
 #include "keel/ref.h"
 #include "keel/result.h"
 #include "keel/static_array.h"
+#include "keel/string.h"
 
 namespace keel::random {
 
@@ -214,6 +216,9 @@ struct Mt19937 {
     /// Seed with a single 32-bit integer (canonical init_genrand).
     void seed(u32 s) noexcept;
 
+    /// Seed with a single 32-bit integer, mapping 0 to the default seed 5489.
+    void seed_zero_default(u32 s) noexcept { seed(s == 0u ? 5489u : s); }
+
     /// Seed with an array of 32-bit keys (canonical init_by_array).
     void seed_array(ArrayRef<u32> key) noexcept;
 
@@ -229,6 +234,9 @@ struct Mt19937 {
     /// 53-bit uniform double in (0, 1) (strictly positive, skips 0.0).
     [[nodiscard]] f64 next_f64_open() noexcept;
 
+    /// Standard normal N(0, 1) via 256-layer Marsaglia-Tsang Ziggurat (reference-engine draw layout).
+    [[nodiscard]] f64 next_normal_f64() noexcept;
+
     /// 24-bit uniform float in [0, 1).
     [[nodiscard]] f32 next_f32() noexcept;
 
@@ -239,6 +247,12 @@ struct Mt19937 {
 
     /// Restore state from `in_state` (size >= kStateSize); guards against the absorbing all-zero state.
     [[nodiscard]] Error set_state(ArrayRef<u32> in_state, usize in_index) noexcept;
+
+    /// Format internal state as `"mt19937 <624 u32 words> <m_mti>"`.
+    [[nodiscard]] String serialize_state(Allocator* alloc = nullptr) const;
+
+    /// Parse and restore internal state from `"mt19937 <624 u32 words> <idx>"`.
+    [[nodiscard]] Error deserialize_state(StringRef blob) noexcept;
 
 private:
     void twist() noexcept;
@@ -1203,5 +1217,108 @@ inline void fill_normal(G& rng, MutArrayRef<f64> out, f64 mean = 0.0, f64 stddev
         }
     }
 }
+
+// ============================================================================
+// 8. Session RNG & Legacy Stream Compatibility
+// ============================================================================
+
+/// Seedable session random-number stream encapsulating MT19937 and legacy v4/v5 generators.
+class SessionRng {
+public:
+    using result_type = u32;
+    static constexpr u32 min() noexcept { return 0u; }
+    static constexpr u32 max() noexcept { return 0xFFFFFFFFu; }
+
+    SessionRng() noexcept { seed(0ULL); }
+
+    [[nodiscard]] u32 operator()() noexcept { return next_u32(); }
+    [[nodiscard]] u32 next_u32() noexcept { return m_mt.next_u32(); }
+    [[nodiscard]] f64 next_res53() noexcept { return m_mt.next_f64_open(); }
+    [[nodiscard]] f64 next_uniform() noexcept;
+    [[nodiscard]] f64 next_f64() noexcept { return next_uniform(); }
+    [[nodiscard]] f64 next_normal() noexcept;
+
+    void seed(u64 s) noexcept;
+    void shuffle() noexcept;
+    [[nodiscard]] String serialize_state(Allocator* alloc = nullptr) const;
+    [[nodiscard]] Error deserialize_state(StringRef blob) noexcept;
+
+    [[nodiscard]] Mt19937& mt() noexcept { return m_mt; }
+    [[nodiscard]] const Mt19937& mt() const noexcept { return m_mt; }
+
+    void enter_legacy_mode() noexcept;
+    void set_legacy_v4_rand(u64 s) noexcept;
+    void set_legacy_v4_randn(u64 s) noexcept;
+    void set_legacy_v4(u64 s) noexcept;
+    void set_legacy_twister_rand(u64 s) noexcept;
+    void set_legacy_twister_rand_state(ArrayRef<u32> state, i32 idx) noexcept;
+    void set_legacy_v5_rand(u64 s) noexcept;
+    void set_legacy_v5_rand_state(ArrayRef<f64> z32, usize idx, f64 borrow, u32 j) noexcept;
+    void set_legacy_v5_randn(u64 s) noexcept;
+    void set_legacy_v5_randn_state(u32 icng, u32 jsr) noexcept;
+
+    [[nodiscard]] u64 legacy_rand_seed() const noexcept { return m_v4_rand_seed; }
+    [[nodiscard]] u64 legacy_randn_seed() const noexcept { return m_v4_randn_seed; }
+    [[nodiscard]] u32 v5_randn_icng() const noexcept { return m_v5_icng; }
+    [[nodiscard]] u32 v5_randn_jsr() const noexcept { return m_v5_jsr; }
+    [[nodiscard]] bool legacy_v4() const noexcept { return m_legacy_mode && (m_legacy_v4_rand || m_legacy_v4_randn); }
+    [[nodiscard]] ArrayRef<f64> v5_swb_z() const noexcept { return m_v5_swb_z.as_ref(); }
+    [[nodiscard]] usize v5_swb_idx() const noexcept { return m_v5_swb_idx; }
+    [[nodiscard]] f64 v5_swb_borrow() const noexcept { return m_v5_swb_borrow; }
+    [[nodiscard]] u32 v5_swb_j() const noexcept { return m_v5_swb_j; }
+
+    [[nodiscard]] f64 v4_uniform() noexcept;
+    [[nodiscard]] f64 v5_uniform() noexcept;
+    [[nodiscard]] f64 v4_randn_uniform() noexcept;
+    [[nodiscard]] f64 v4_normal() noexcept;
+    [[nodiscard]] f64 v5_normal() noexcept;
+
+private:
+    [[nodiscard]] u32 shr3_step() noexcept;
+
+    Mt19937 m_mt{};
+    bool m_legacy_mode = false;
+    bool m_legacy_v4_rand = false;
+    bool m_legacy_v5_rand = false;
+    bool m_legacy_v4_randn = false;
+    StaticArray<f64, 32> m_v5_swb_z{};
+    usize m_v5_swb_idx = 0;
+    f64 m_v5_swb_borrow = 0.0;
+    u32 m_v5_swb_j = 0x80000000u;
+    u64 m_v4_rand_seed = 0ULL;
+    u64 m_v4_rand_state = 1144108930ULL;
+    u64 m_v4_randn_seed = 0ULL;
+    u64 m_v4_randn_state = 1144108930ULL;
+    u32 m_v5_icng = 362436069u;
+    u32 m_v5_jsr = 521288629u;
+};
+
+/// Fill `dst` with session-aware uniform U(0, 1) draws.
+void fill_session_uniform(SessionRng& rng, MutArrayRef<f64> dst) noexcept;
+
+/// Fill `dst` with N(0, sigma^2) draws from the session normal stream.
+void fill_session_normal(SessionRng& rng, MutArrayRef<f64> dst, f64 sigma = 1.0) noexcept;
+
+/// Fill `dst` with independent (re, im) ~ N(0, sigma^2) draws per element.
+void fill_complex_normal(SessionRng& rng, MutArrayRef<c64> dst, f64 sigma = 1.0) noexcept;
+
+/// Fill `dst` with CN(0, 1): draws all real components first, then all imaginary components, scaled by sqrt(0.5).
+void fill_rayleigh_cn01(SessionRng& rng, MutArrayRef<c64> dst, Allocator* scratch_alloc = nullptr) noexcept;
+
+/// Fill `dst` with canonical 53-bit MT19937 uniforms in (0, 1).
+void fill_res53(SessionRng& rng, MutArrayRef<f64> dst) noexcept;
+
+/// Fill `dst` using a fresh local MT19937 seeded via `seed_zero_default(seed)`.
+void fill_res53_seeded(u32 seed, MutArrayRef<f64> dst) noexcept;
+
+/// Fill `dst` with uniform integers in `[lo, hi]` stored as `f64`. Returns `InvalidArgument` if `lo > hi`.
+[[nodiscard]] Error fill_uniform_int_f64(SessionRng& rng, i64 lo, i64 hi, MutArrayRef<f64> dst) noexcept;
+
+/// 1-arg permutation of `1..dst.size()` via `[~, p] = stable_sort(u)`.
+void randperm_sort_1based(SessionRng& rng, MutArrayRef<f64> dst, Allocator* scratch_alloc = nullptr);
+
+/// 2-arg k-permutation of `1..n` into `dst[0..k)` using session uniform draws.
+[[nodiscard]] Error randperm_k_1based(SessionRng& rng, usize n, usize k, MutArrayRef<f64> dst,
+                                      Allocator* scratch_alloc = nullptr);
 
 } // namespace keel::random
