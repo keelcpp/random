@@ -651,6 +651,81 @@ template <typename G>
     return scale * keel::pow(-keel::log(uniform_f64_open(rng)), 1.0 / shape);
 }
 
+namespace random_detail {
+
+template <typename G>
+[[nodiscard]] inline f64 draw_res53_open(G& rng) noexcept {
+    if constexpr (requires { rng.next_res53(); }) {
+        return rng.next_res53();
+    } else if constexpr (requires { rng.genRes53(); }) {
+        return rng.genRes53();
+    } else {
+        return uniform_f64_open(rng);
+    }
+}
+
+template <typename G>
+[[nodiscard]] inline f64 draw_session_normal(G& rng) noexcept {
+    if constexpr (requires { rng.next_normal(); }) {
+        return rng.next_normal();
+    } else if constexpr (requires { rng.nextNormal(); }) {
+        return rng.nextNormal();
+    } else {
+        return normal_f64(rng);
+    }
+}
+
+} // namespace random_detail
+
+/// Extreme value (type-I minimum Gumbel) distribution with location `mu` and scale `sigma > 0`.
+/// Returns IEEE NaN if `!(sigma > 0.0)`.
+template <typename G>
+[[nodiscard]] inline f64 extreme_value_f64(G& rng, f64 mu = 0.0, f64 sigma = 1.0) noexcept {
+    if (!(sigma > 0.0)) return Limits<f64>::quiet_nan();
+    const f64 u = random_detail::draw_res53_open(rng);
+    const f64 safe = (u > 0.0) ? u : Limits<f64>::kMin;
+    return mu + sigma * keel::log(-keel::log(safe));
+}
+
+/// Generalized Pareto distribution with shape `k`, scale `sigma > 0`, and threshold `theta`.
+/// Returns IEEE NaN if `!(sigma > 0.0)`.
+template <typename G>
+[[nodiscard]] inline f64 generalized_pareto_f64(G& rng, f64 k, f64 sigma = 1.0,
+                                                f64 theta = 0.0) noexcept {
+    if (!(sigma > 0.0)) return Limits<f64>::quiet_nan();
+    f64 u = random_detail::draw_res53_open(rng);
+    if (u <= 0.0) u = Limits<f64>::kMin;
+    return (k == 0.0) ? (theta - sigma * keel::log(u))
+                      : (theta + sigma * (keel::pow(u, -k) - 1.0) / k);
+}
+
+/// Nakagami distribution with shape `mu > 0` and spread `omega > 0`.
+/// Returns IEEE NaN for invalid parameters.
+template <typename G>
+[[nodiscard]] inline f64 nakagami_f64(G& rng, f64 mu, f64 omega = 1.0) noexcept {
+    if (!(mu > 0.0 && omega > 0.0)) return Limits<f64>::quiet_nan();
+    return keel::sqrt(gamma_f64(rng, mu, omega / mu));
+}
+
+/// Rayleigh distribution with scale `b >= 0` (`b == 0` returns `0.0`, negative/NaN returns IEEE NaN).
+template <typename G>
+[[nodiscard]] inline f64 rayleigh_f64(G& rng, f64 b = 1.0) noexcept {
+    if (!(b > 0.0)) return (b == 0.0) ? 0.0 : Limits<f64>::quiet_nan();
+    const f64 z1 = random_detail::draw_session_normal(rng);
+    const f64 z2 = random_detail::draw_session_normal(rng);
+    return keel::sqrt(z1 * z1 + z2 * z2) * b;
+}
+
+/// Rician distribution with noncentrality `s >= 0` and scale `sigma > 0`.
+/// Returns IEEE NaN for invalid parameters.
+template <typename G>
+[[nodiscard]] inline f64 rician_f64(G& rng, f64 s, f64 sigma = 1.0) noexcept {
+    if (!(s >= 0.0 && sigma > 0.0)) return Limits<f64>::quiet_nan();
+    const f64 a = normal_f64(rng, s, sigma);
+    const f64 b = normal_f64(rng, 0.0, sigma);
+    return keel::sqrt(a * a + b * b);
+}
+
 /// Log-normal float distribution: exp(mu + sigma * N(0, 1)).
 template <typename G>
 [[nodiscard]] inline f32 lognormal_f32(G& rng, f32 mu = 0.0f, f32 sigma = 1.0f) noexcept {

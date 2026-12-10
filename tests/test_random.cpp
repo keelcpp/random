@@ -956,6 +956,111 @@ void test_session_batch_and_permutations() {
     for (keel::usize i = 0; i < 6; ++i) CHECK(pk_dense_a[i] == pk_dense_b[i]);
 }
 
+void test_wave5_distributions() {
+    const keel::f64 nan = keel::Limits<keel::f64>::quiet_nan();
+
+    // Domain validation checks (NaN on invalid params, 0.0 on rayleigh_f64(b == 0.0)).
+    {
+        keel::random::DefaultRng rng(101ULL);
+        CHECK(keel::is_nan(extreme_value_f64(rng, 0.0, 0.0)));
+        CHECK(keel::is_nan(extreme_value_f64(rng, 0.0, -1.0)));
+        CHECK(keel::is_nan(extreme_value_f64(rng, 0.0, nan)));
+
+        CHECK(keel::is_nan(generalized_pareto_f64(rng, 0.5, 0.0, 0.0)));
+        CHECK(keel::is_nan(generalized_pareto_f64(rng, 0.5, -2.0, 0.0)));
+        CHECK(keel::is_nan(generalized_pareto_f64(rng, 0.5, nan, 0.0)));
+
+        CHECK(keel::is_nan(nakagami_f64(rng, 0.0, 1.0)));
+        CHECK(keel::is_nan(nakagami_f64(rng, -1.0, 1.0)));
+        CHECK(keel::is_nan(nakagami_f64(rng, 1.0, 0.0)));
+        CHECK(keel::is_nan(nakagami_f64(rng, 1.0, -1.0)));
+        CHECK(keel::is_nan(nakagami_f64(rng, nan, 1.0)));
+        CHECK(keel::is_nan(nakagami_f64(rng, 1.0, nan)));
+
+        CHECK(rayleigh_f64(rng, 0.0) == 0.0);
+        CHECK(keel::is_nan(rayleigh_f64(rng, -0.5)));
+        CHECK(keel::is_nan(rayleigh_f64(rng, nan)));
+
+        CHECK(keel::is_nan(rician_f64(rng, -0.1, 1.0)));
+        CHECK(keel::is_nan(rician_f64(rng, 1.0, 0.0)));
+        CHECK(keel::is_nan(rician_f64(rng, 1.0, -1.0)));
+        CHECK(keel::is_nan(rician_f64(rng, nan, 1.0)));
+        CHECK(keel::is_nan(rician_f64(rng, 1.0, nan)));
+    }
+
+    // SessionRng draw parity: extreme_value & generalized_pareto draw next_res53();
+    // rayleigh draws next_normal(); nakagami & rician draw gamma_f64 / normal_f64.
+    {
+        SessionRng sa;
+        SessionRng sb;
+        sa.seed(0ULL);
+        sb.seed(0ULL);
+        const keel::f64 ev = extreme_value_f64(sa, 1.5, 2.0);
+        const keel::f64 u_ev = sb.next_res53();
+        CHECK(keel::abs(ev - (1.5 + 2.0 * keel::log(-keel::log(u_ev)))) < 1e-15);
+
+        sa.seed(42ULL);
+        sb.seed(42ULL);
+        const keel::f64 gp0 = generalized_pareto_f64(sa, 0.0, 1.5, 2.0);
+        const keel::f64 u_gp0 = sb.next_res53();
+        CHECK(keel::abs(gp0 - (2.0 - 1.5 * keel::log(u_gp0))) < 1e-15);
+
+        const keel::f64 gp1 = generalized_pareto_f64(sa, 0.25, 1.5, 2.0);
+        const keel::f64 u_gp1 = sb.next_res53();
+        CHECK(keel::abs(gp1 - (2.0 + 1.5 * (keel::pow(u_gp1, -0.25) - 1.0) / 0.25)) < 1e-15);
+
+        sa.seed(77ULL);
+        sb.seed(77ULL);
+        const keel::f64 ry = rayleigh_f64(sa, 3.0);
+        const keel::f64 z1 = sb.next_normal();
+        const keel::f64 z2 = sb.next_normal();
+        CHECK(keel::abs(ry - keel::sqrt(z1 * z1 + z2 * z2) * 3.0) < 1e-15);
+
+        sa.seed(99ULL);
+        sb.seed(99ULL);
+        const keel::f64 nk = nakagami_f64(sa, 2.0, 8.0);
+        CHECK(keel::abs(nk - keel::sqrt(gamma_f64(sb, 2.0, 4.0))) < 1e-15);
+
+        sa.seed(123ULL);
+        sb.seed(123ULL);
+        const keel::f64 rc = rician_f64(sa, 0.0, 2.5);
+        const keel::f64 rca = normal_f64(sb, 0.0, 2.5);
+        const keel::f64 rcb = normal_f64(sb, 0.0, 2.5);
+        CHECK(keel::abs(rc - keel::sqrt(rca * rca + rcb * rcb)) < 1e-15);
+    }
+
+    // Moment checks with DefaultRng (Xoshiro256PlusPlus).
+    {
+        keel::random::DefaultRng rng(20261210ULL);
+        constexpr keel::usize kN = 20000;
+        // EV(mu=1.0, sigma=2.0): mean = mu - gamma*sigma ~ 1.0 - 0.57721566*2 ~ -0.1544313
+        auto st_ev = collect_stats(kN, [&]() { return extreme_value_f64(rng, 1.0, 2.0); });
+        CHECK(keel::abs(st_ev.mean - (1.0 - 2.0 * 0.5772156649015329)) < 0.08);
+
+        // GP(k=0.0, sigma=2.0, theta=1.0) == theta + Exp(rate=1/sigma): mean = 3.0
+        auto st_gp = collect_stats(kN, [&]() { return generalized_pareto_f64(rng, 0.0, 2.0, 1.0); });
+        CHECK(keel::abs(st_gp.mean - 3.0) < 0.08);
+
+        // Rayleigh(b=2.0): mean = b * sqrt(pi / 2) ~ 2.506628
+        auto st_ry = collect_stats(kN, [&]() { return rayleigh_f64(rng, 2.0); });
+        CHECK(keel::abs(st_ry.mean - 2.0 * keel::sqrt(keel::kPi * 0.5)) < 0.06);
+
+        // Nakagami(mu=2.0, omega=4.0): E[X^2] = omega = 4.0
+        auto st_nk2 = collect_stats(kN, [&]() {
+            const keel::f64 x = nakagami_f64(rng, 2.0, 4.0);
+            return x * x;
+        });
+        CHECK(keel::abs(st_nk2.mean - 4.0) < 0.12);
+
+        // Rician(s=3.0, sigma=1.0): E[X^2] = s^2 + 2*sigma^2 = 11.0
+        auto st_rc2 = collect_stats(kN, [&]() {
+            const keel::f64 x = rician_f64(rng, 3.0, 1.0);
+            return x * x;
+        });
+        CHECK(keel::abs(st_rc2.mean - 11.0) < 0.20);
+    }
+}
+
 keel::i32 cli_dump_reference(keel::StringRef out_dir) {
     // 1. PRNG reference streams (binary u64/u32)
     {
@@ -1059,6 +1164,7 @@ int main(int argc, char** argv) {
     test_mt19937_extensions();
     test_session_rng();
     test_session_batch_and_permutations();
+    test_wave5_distributions();
 
     if (g_failures == 0) {
         keel::println("All keel::random tests passed.");
